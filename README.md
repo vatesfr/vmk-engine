@@ -1318,6 +1318,97 @@ make lint   # requires golangci-lint
 make vuln   # requires govulncheck
 ```
 
+### Load testing
+
+[`hack/load-test-clusters.sh`](hack/load-test-clusters.sh) creates a batch of
+test clusters through the HTTP API, follows their progress and deletes them.
+It requires `curl`, `jq`, `kubectl` on the management cluster and a running
+service (for example through
+[the Helm service port-forward](#local-access-to-the-helm-service)). Pass
+`--url` or set `VMK_URL` when it does not listen on `http://127.0.0.1:8080`.
+
+Each cluster needs its own control plane IP: the script allocates them
+consecutively from `--start-ip`, so this range must be free on the VM network.
+Every VM counts against the XCP-ng pool: 100 clusters with the default single
+control plane and worker means 200 VMs.
+
+```bash
+# Print the requests without creating anything, then start small.
+hack/load-test-clusters.sh create --start-ip 10.0.0.100 --count 100 --dry-run
+hack/load-test-clusters.sh create --start-ip 10.0.0.100 --count 5
+
+# Follow and delete one run, using the run ID printed by create.
+hack/load-test-clusters.sh status --run-id 20261124-153000
+hack/load-test-clusters.sh delete --run-id 20261124-153000
+```
+
+Clusters are named `<prefix>-000`, `<prefix>-001`… (`--prefix`, `lt` by default), their VMs
+`loadtest-<cluster>-cp-<id>` and `loadtest-<cluster>-worker-<id>`, and the
+clusters are tagged
+`loadtest=<run ID>`; `status` and `delete` only touch clusters with this tag,
+and without `--run-id` they cover every run. A name that already exists returns
+`EXISTS` and is not recreated, so use another `--prefix` for concurrent runs.
+`create` and `delete` print a summary and exit with status 1 if a request
+failed. Run the script without arguments for all options, such as
+`--cp-replicas`, `--worker-replicas`, `--version` and `--parallel`.
+
+`delete` and `scale` find the clusters with `kubectl` and delete each one with
+`DELETE /kubernetes/clusters/{id}`, computing the ID from the name as vmk does:
+the service runs out of memory listing about 1,000 clusters, so the script never
+needs its list. `status` still reads that list.
+
+To load the service without creating VMs for every cluster, add mocks with
+`--mocks`: `create` makes the `--count` real clusters through the API, waits
+until they are available (`--wait-timeout`, 30 minutes by default), then copies
+them with `kubectl` on the management cluster. The mocks are numbered after the
+real clusters and dealt to them in turn, so each real cluster gets the same
+number of mocks, give or take one, and each mock has as many machines as its
+source. Only the real clusters need a control plane IP.
+
+```bash
+# 3 real clusters (lt-000 to lt-002) and 97 mocks (lt-003 to lt-099).
+hack/load-test-clusters.sh create --start-ip 10.0.0.100 --count 3 --mocks 97
+```
+
+`mock --source <cluster> --count N` copies an existing cluster on its own, as
+`mock-000`, `mock-001`… by default.
+
+`scale` changes the number of real clusters (`--count`) and mocks (`--mocks`) of
+a run afterwards; an omitted option keeps the current number. The mocks stay
+spread evenly: new ones go to the real clusters with the fewest mocks, removed
+ones are the newest of the real clusters with the most, and mocks move from the
+most loaded real clusters to new ones. Removing a real cluster removes the
+newest ones and their mocks, which would otherwise read the kubeconfig of a
+deleted cluster. New real clusters need `--start-ip` and copy the version and
+machine counts of the run's first cluster unless given. `scale` creates and
+waits for new clusters before deleting anything, and `--dry-run` prints the plan.
+
+```bash
+# 5 real clusters and 200 mocks, from whatever the run has now.
+hack/load-test-clusters.sh scale --run-id 20261124-153000 --count 5 --mocks 200 \
+  --start-ip 10.0.0.103
+```
+
+Each mock is a paused CAPI Cluster with copies of the source's Machines, status
+and kubeconfig Secret. It takes the source's run ID, so `delete` removes the
+source and its mocks together. Workload reads of every
+mock reach the source's API server, so listing clusters loads it once per mock.
+To keep CAPI from touching the source when a mock is deleted, the mock's
+references name objects that do not exist and its Machines have no provider ID
+or node reference. Node operations on a mock therefore return `409`, and scaling
+or upgrading a mock fails. With no control plane to delete them, the control
+plane Machines of a deleted mock would keep their CAPI finalizer forever:
+`delete` and `scale` delete them and remove their finalizers after vmk deleted
+the mock. Rerun `delete` if it stopped halfway: it also releases the Machines
+left by mocks that are already gone.
+
+Mocks are written `--batch` at a time (50 by default, about 200 objects) with a
+`--batch-pause` (5 seconds by default) in between, and each write is retried up
+to five times: thousands of objects in one request time out etcd on a slow disk.
+Writes use server-side apply, so rerunning a command that stopped resumes it.
+Every mock also adds a Cluster, Machines and a Secret that the CAPI controllers
+cache: with about 1,000 mocks, the Vates provider needed about 220 MiB.
+
 ## Architecture
 
 ```text

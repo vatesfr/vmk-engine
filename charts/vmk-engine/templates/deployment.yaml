@@ -44,6 +44,17 @@ spec:
             - --address={{ .Values.config.address }}
             - --port={{ .Values.config.port }}
             - --swagger-ui={{ .Values.config.swaggerUI }}
+            {{- if .Values.apiKey.disabled }}
+            - --no-api-key
+            {{- end }}
+          {{- if not .Values.apiKey.disabled }}
+          env:
+            - name: VMK_ENGINE_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ required "apiKey.existingSecret is required unless apiKey.disabled is true" .Values.apiKey.existingSecret }}
+                  key: {{ .Values.apiKey.secretKey }}
+          {{- end }}
           ports:
             - name: http
               containerPort: {{ .Values.config.port }}

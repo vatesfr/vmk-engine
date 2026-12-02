@@ -49,6 +49,7 @@ var (
 	ErrClusterAlreadyExists                   = errors.New("cluster already exists")
 	ErrClusterCreationFailed                  = errors.New("failed to create cluster")
 	ErrClusterCreationDefaultsRetrievalFailed = errors.New("failed to get cluster creation defaults")
+	ErrClusterCreationConfigurationMissing    = errors.New("cluster creation configuration is missing")
 	ErrClusterListingFailed                   = errors.New("failed to list clusters")
 	ErrClusterRetrievalFailed                 = errors.New("failed to get cluster")
 	ErrClusterNodesRetrievalFailed            = errors.New("failed to get cluster nodes")

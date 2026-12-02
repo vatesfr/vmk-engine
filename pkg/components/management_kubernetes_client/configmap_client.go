@@ -13,6 +13,7 @@ import (
 	"github.com/vatesfr/vmk-engine/pkg/strategies"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/util/json"
 )
 
@@ -33,25 +34,36 @@ func NewConfigMapClient(kubernetesClient client.Client, namespace string) Config
 }
 
 func (c ConfigMapClient) GetClusterCreationDefaults(ctx context.Context) (strategies.ClusterCreationDefaults, error) {
-	configMap := &corev1.ConfigMap{}
-	if err := c.kubernetesClient.Get(ctx, client.ObjectKey{
-		Namespace: c.namespace, Name: ClusterDefaultsConfigMapName,
-	}, configMap); err != nil {
-		return strategies.ClusterCreationDefaults{}, fmt.Errorf("get cluster defaults ConfigMap: %w", err)
+	configMap, err := c.getConfigMap(ctx, ClusterDefaultsConfigMapName, "it is rendered by the Helm chart; reinstall or upgrade the chart")
+	if err != nil {
+		return strategies.ClusterCreationDefaults{}, err
 	}
 	defaults, err := parseClusterDefaults(configMap.Data)
 	if err != nil {
 		return defaults, err
 	}
 
-	infrastructure := &corev1.ConfigMap{}
-	if err := c.kubernetesClient.Get(ctx, client.ObjectKey{
-		Namespace: c.namespace, Name: XOInfrastructureConfigMapName,
-	}, infrastructure); err != nil {
-		return strategies.ClusterCreationDefaults{}, fmt.Errorf("get XO infrastructure ConfigMap %q (requires %s and %s): %w",
-			XOInfrastructureConfigMapName, controlPlaneMachineSpecKey, workerMachineSpecKey, err)
+	infrastructure, err := c.getConfigMap(ctx, XOInfrastructureConfigMapName, fmt.Sprintf(
+		"create it with the required keys %q and %q (see the README, section \"XO infrastructure ConfigMap\")",
+		controlPlaneMachineSpecKey, workerMachineSpecKey))
+	if err != nil {
+		return strategies.ClusterCreationDefaults{}, err
 	}
 	return applyXOInfrastructure(defaults, infrastructure.Data)
+}
+
+// getConfigMap reads a required ConfigMap; a missing one yields an error that tells the operator how to create it.
+func (c ConfigMapClient) getConfigMap(ctx context.Context, name, howToCreate string) (*corev1.ConfigMap, error) {
+	configMap := &corev1.ConfigMap{}
+	err := c.kubernetesClient.Get(ctx, client.ObjectKey{Namespace: c.namespace, Name: name}, configMap)
+	if apierrors.IsNotFound(err) {
+		return nil, fmt.Errorf("%w: ConfigMap %q not found in namespace %q: %s",
+			strategies.ErrClusterCreationConfigurationMissing, name, c.namespace, howToCreate)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get ConfigMap %q in namespace %q: %w", name, c.namespace, err)
+	}
+	return configMap, nil
 }
 
 // applyXOInfrastructure deep-merges the customer overlays over the chart machine specs.
@@ -64,7 +76,8 @@ func applyXOInfrastructure(d strategies.ClusterCreationDefaults, data map[string
 		{workerMachineSpecKey, &d.WorkerMachineSpec},
 	} {
 		if strings.TrimSpace(data[field.key]) == "" {
-			return d, fmt.Errorf("ConfigMap %q is missing required key %q", XOInfrastructureConfigMapName, field.key)
+			return d, fmt.Errorf("%w: ConfigMap %q is missing required key %q",
+				strategies.ErrClusterCreationConfigurationMissing, XOInfrastructureConfigMapName, field.key)
 		}
 		overlay, err := parseConfigurationObject(data[field.key])
 		if err != nil {
@@ -105,7 +118,8 @@ func parseConfigurationObject(raw string) (map[string]any, error) {
 }
 
 func missingConfigMapKeyError(key string) error {
-	return fmt.Errorf("ConfigMap %q is missing required key %q", ClusterDefaultsConfigMapName, key)
+	return fmt.Errorf("%w: ConfigMap %q is missing required key %q",
+		strategies.ErrClusterCreationConfigurationMissing, ClusterDefaultsConfigMapName, key)
 }
 
 const (

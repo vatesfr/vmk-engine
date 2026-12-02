@@ -51,6 +51,8 @@ func toHTTPError(err error) error {
 	switch {
 	case errors.Is(err, strategies.ErrWorkloadUnavailable):
 		return fuego.HTTPError{Err: err, Status: http.StatusServiceUnavailable, Title: "Workload cluster unavailable", Detail: strategies.ErrWorkloadUnavailable.Error()}
+	case errors.Is(err, strategies.ErrClusterCreationConfigurationMissing):
+		return fuego.HTTPError{Err: err, Status: http.StatusServiceUnavailable, Title: "Cluster creation not configured", Detail: err.Error()}
 	case errors.Is(err, strategies.ErrDrainTimeout):
 		return fuego.HTTPError{Err: err, Status: http.StatusGatewayTimeout, Title: "Drain timed out", Detail: strategies.ErrDrainTimeout.Error()}
 	case errors.Is(err, strategies.ErrNodeNotRegistered), errors.Is(err, strategies.ErrNodeOperationConflict), errors.Is(err, strategies.ErrDrainBlocked):

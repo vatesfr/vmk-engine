@@ -109,6 +109,15 @@ func TestToHTTPErrorPreservesOtherHTTPStatuses(t *testing.T) {
 	assert.Equal(t, http.StatusInternalServerError, status.StatusCode())
 }
 
+func TestToHTTPErrorExposesMissingConfiguration(t *testing.T) {
+	input := fmt.Errorf("%w: %w", strategies.ErrClusterCreationDefaultsRetrievalFailed,
+		fmt.Errorf(`%w: ConfigMap "xo-infrastructure" not found`, strategies.ErrClusterCreationConfigurationMissing))
+	var problem fuego.HTTPError
+	require.ErrorAs(t, toHTTPError(input), &problem)
+	assert.Equal(t, http.StatusServiceUnavailable, problem.Status)
+	assert.Contains(t, problem.Detail, `ConfigMap "xo-infrastructure" not found`)
+}
+
 func TestClusterDescriptionHTTPValidation(t *testing.T) {
 	for _, tc := range []struct {
 		name        string

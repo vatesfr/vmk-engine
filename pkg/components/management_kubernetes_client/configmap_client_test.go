@@ -69,18 +69,24 @@ func TestConfigMapClientGetClusterCreationDefaults(t *testing.T) {
 	updated := want
 	updated.WorkerName = "updated-workers"
 	testCases := map[string]testConfigMapParams{
-		"legacy version key is ignored":       {data: validConfigMapData(map[string]string{"kubernetesVersion": "invalid"}), want: want},
-		"valid configuration":                 {data: validConfigMapData(nil), want: want},
-		"empty load balancer":                 {data: validConfigMapData(map[string]string{loadBalancerKey: ""}), want: withoutLoadBalancer},
-		"missing ConfigMap":                   {missing: true, wantErrContains: "get cluster defaults ConfigMap"},
-		"empty ConfigMap":                     {wantErrContains: workerNameKey},
-		"partial ConfigMap":                   {data: map[string]string{workerNameKey: "custom"}, wantErrContains: podCIDRKey},
-		"missing XO infrastructure ConfigMap": {data: validConfigMapData(nil), infraMissing: true, wantErrContains: XOInfrastructureConfigMapName},
+		"legacy version key is ignored": {data: validConfigMapData(map[string]string{"kubernetesVersion": "invalid"}), want: want},
+		"valid configuration":           {data: validConfigMapData(nil), want: want},
+		"empty load balancer":           {data: validConfigMapData(map[string]string{loadBalancerKey: ""}), want: withoutLoadBalancer},
+		"missing ConfigMap": {
+			missing: true, wantErr: strategies.ErrClusterCreationConfigurationMissing,
+			wantErrContains: `ConfigMap "` + ClusterDefaultsConfigMapName + `" not found in namespace "` + testCreationNamespace + `"`,
+		},
+		"empty ConfigMap":   {wantErrContains: workerNameKey},
+		"partial ConfigMap": {data: map[string]string{workerNameKey: "custom"}, wantErrContains: podCIDRKey},
+		"missing XO infrastructure ConfigMap": {
+			data: validConfigMapData(nil), infraMissing: true, wantErr: strategies.ErrClusterCreationConfigurationMissing,
+			wantErrContains: `ConfigMap "` + XOInfrastructureConfigMapName + `" not found in namespace "` + testCreationNamespace + `"`,
+		},
 		"empty XO infrastructure overlay": {
 			data: validConfigMapData(nil), infra: map[string]string{controlPlaneMachineSpecKey: testInfraYAML},
-			wantErrContains: workerMachineSpecKey,
+			wantErr: strategies.ErrClusterCreationConfigurationMissing, wantErrContains: workerMachineSpecKey,
 		},
-		"Kubernetes read error": {getErr: readErr, wantErr: readErr, wantErrContains: "get cluster defaults ConfigMap"},
+		"Kubernetes read error": {getErr: readErr, wantErr: readErr, wantErrContains: `get ConfigMap "` + ClusterDefaultsConfigMapName + `"`},
 		"reloads defaults on every call": {
 			data: validConfigMapData(nil), want: want,
 			updatedData: validConfigMapData(map[string]string{workerNameKey: updated.WorkerName}),

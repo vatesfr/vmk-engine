@@ -49,6 +49,14 @@ func toHTTPError(err error) error {
 	}
 
 	switch {
+	case errors.Is(err, strategies.ErrInvalidCertificateRequest):
+		return fuego.HTTPError{Err: err, Status: http.StatusUnprocessableEntity, Title: "Invalid certificate signing request", Detail: err.Error()}
+	case errors.Is(err, strategies.ErrCertificateRequestIdentityMismatch):
+		return fuego.HTTPError{Err: err, Status: http.StatusUnprocessableEntity, Title: "Certificate identity mismatch", Detail: err.Error()}
+	case errors.Is(err, strategies.ErrClientCertificateIssuanceTimeout):
+		return fuego.HTTPError{Err: err, Status: http.StatusGatewayTimeout, Title: "Certificate issuance timed out", Detail: strategies.ErrClientCertificateIssuanceTimeout.Error()}
+	case errors.Is(err, strategies.ErrClientCertificateIssuanceFailed):
+		return fuego.HTTPError{Err: err, Status: http.StatusServiceUnavailable, Title: "Certificate issuance failed", Detail: strategies.ErrClientCertificateIssuanceFailed.Error()}
 	case errors.Is(err, strategies.ErrWorkloadUnavailable):
 		return fuego.HTTPError{Err: err, Status: http.StatusServiceUnavailable, Title: "Workload cluster unavailable", Detail: strategies.ErrWorkloadUnavailable.Error()}
 	case errors.Is(err, strategies.ErrDrainTimeout):

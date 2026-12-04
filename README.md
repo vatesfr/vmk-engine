@@ -160,7 +160,6 @@ make pre-commit
 
 ```bash
 go mod download
-export VMK_ENGINE_API_KEY="$(openssl rand -hex 32)"
 go run ./cmd/http_server \
   --kube-client=kubeconfig \
   --kubeconfig="$HOME/.kube/config" \
@@ -171,15 +170,16 @@ go run ./cmd/http_server \
   --no-tls
 ```
 
-`--no-tls` serves plain HTTP, acceptable on `127.0.0.1` only; see
-[Server configuration](#server-configuration) to serve HTTPS.
+`--no-tls` serves plain HTTP without authentication, acceptable on `127.0.0.1`
+only; see [Server configuration](#server-configuration) to serve HTTPS with
+client certificates.
 
 Check that the service is running:
 
 ```bash
 curl http://127.0.0.1:8080/ping
 # {"message":"pong"}
-curl -H "API-Key: $VMK_ENGINE_API_KEY" http://127.0.0.1:8080/kubernetes/clusters
+curl http://127.0.0.1:8080/kubernetes/clusters
 ```
 
 The OpenAPI interface is available under `/swagger/`, and the JSON
@@ -195,7 +195,8 @@ go run ./cmd/http_server \
   --port=8080 \
   --swagger-ui=stoplight \
   --tls-cert-file=/etc/vmk-engine/tls/tls.crt \
-  --tls-key-file=/etc/vmk-engine/tls/tls.key
+  --tls-key-file=/etc/vmk-engine/tls/tls.key \
+  --client-ca-file=/etc/vmk-engine/client-ca/ca.crt
 ```
 
 In `in-cluster` mode, the client automatically uses the token and certificate
@@ -203,23 +204,35 @@ authority mounted in the pod.
 
 ## Server configuration
 
-The API key comes from the `VMK_ENGINE_API_KEY` environment variable. It is
-mandatory: the server refuses to start when it is missing or empty, unless
-`--no-api-key` explicitly disables authentication (for local development; the
-server then logs a warning, and refuses to start if the variable is also set).
-It is read once at startup, so the server must be restarted to change the key. Clients send it in the `API-Key`
-header on every `/kubernetes` route, including the SSE stream. `/ping` and the
-OpenAPI interface under `/swagger/` stay public; the specification declares the
-`apiKeyAuth` scheme, so the OpenAPI interface offers
-an "Authorize" button. Requests without the right key receive
-`401 Unauthorized`.
+TLS is mandatory: the server refuses to start without `--tls-cert-file` and
+`--tls-key-file`, unless `--no-tls` explicitly serves plain HTTP (for debugging;
+the server then logs a warning, and refuses to start if a certificate flag is
+also set). The certificate is checked at startup and reloaded when its files
+change.
 
-TLS is mandatory in the same way: the server refuses to start without
-`--tls-cert-file` and `--tls-key-file`, unless `--no-tls` explicitly serves plain
-HTTP (for debugging; the server then logs a warning, and refuses to start if a
-certificate flag is also set). The certificate is checked at startup and reloaded
-when its files change. See [docs/tls.md](docs/tls.md) for the certificate, the
-clients and the risks.
+Clients authenticate with a certificate (mutual TLS). The server refuses to
+start without `--client-ca-file`, the PEM bundle that signs the client
+certificates, unless `--no-client-auth` explicitly serves the routes without
+authentication. With `--no-tls`, there is no authentication at all.
+
+- Every `/kubernetes` route, the SSE stream included, requires a client
+  certificate signed by the client CA. Without one, the request gets
+  `401 Unauthorized`; a certificate signed by another CA fails the TLS handshake.
+- `--allowed-client-names` restricts the clients to some certificate Common
+  Names, DNS SANs or URI SANs (such as SPIFFE IDs); another certificate signed
+  by the CA gets `403 Forbidden`.
+- `/ping` and the OpenAPI interface under `/swagger/` stay reachable without a
+  certificate, so that the kubelet probes work: the handshake asks for a client
+  certificate without requiring it.
+- The client CA bundle is reloaded when it changes, keeping the previous one if
+  the new file is invalid. During a CA rotation, put both CAs in the bundle.
+- The server logs a warning, at most once an hour per certificate, when a client
+  uses a certificate with less than a quarter of its lifetime left.
+- With `--client-cert-issuer`, clients renew their certificate through
+  `POST /kubernetes/client-certificate`, signed by that cert-manager issuer:
+  see [Client certificate renewal](docs/tls.md#client-certificate-renewal).
+
+See [docs/tls.md](docs/tls.md) for the certificates, the clients and the risks.
 
 All other options are exposed as Cobra flags:
 
@@ -231,10 +244,16 @@ All other options are exposed as Cobra flags:
 | `--address` | `0.0.0.0` | HTTP server listen address |
 | `--port`, `-p` | `8080` | HTTP server listen port |
 | `--swagger-ui` | `stoplight` | OpenAPI interface: `swagger`, `stoplight`, or `disabled` |
-| `--no-api-key` | `false` | Serve the `/kubernetes` routes without authentication instead of requiring `VMK_ENGINE_API_KEY` |
 | `--tls-cert-file` | none (required unless `--no-tls`) | PEM certificate served over HTTPS, reloaded when it changes |
 | `--tls-key-file` | none (required unless `--no-tls`) | PEM private key of `--tls-cert-file` |
-| `--no-tls` | `false` | Serve plain HTTP instead of requiring a certificate |
+| `--no-tls` | `false` | Serve plain HTTP, without authentication, instead of requiring a certificate |
+| `--client-ca-file` | none (required unless `--no-client-auth` or `--no-tls`) | PEM CA bundle that signs the client certificates, reloaded when it changes |
+| `--allowed-client-names` | empty | Comma-separated client certificate CNs, DNS SANs or URI SANs accepted; empty accepts every certificate signed by the client CA |
+| `--no-client-auth` | `false` | Serve the `/kubernetes` routes over HTTPS without client certificates |
+| `--client-cert-issuer` | empty | cert-manager issuer signing client certificate renewals; enables `POST /kubernetes/client-certificate` |
+| `--client-cert-issuer-kind` | `Issuer` | `Issuer` or `ClusterIssuer` |
+| `--client-cert-namespace` | none (required with `--client-cert-issuer`) | Namespace of the renewal `CertificateRequest`s, that of the issuer when it is an `Issuer` |
+| `--client-cert-duration` | `720h` | Validity of renewed client certificates, at least `1h` |
 
 To display the help generated by the binary:
 
@@ -413,10 +432,11 @@ read Node states and volumes concurrently for each cluster.
 
 Base URL: `http://localhost:8080`.
 
-Every `/kubernetes` route requires the API key (see
+Every `/kubernetes` route requires a client certificate (see
 [Server configuration](#server-configuration)). For brevity, the `curl`
-examples in this document omit it: add
-`-H "API-Key: $VMK_ENGINE_API_KEY"` to each command.
+examples in this document use a local server started with `--no-tls`; against a
+deployed server, use its `https://` URL and add
+`--cacert vmk-engine-ca.crt --cert client.crt --key client.key` to each command.
 
 | Method | Route | Description | Current status |
 | --- | --- | --- | --- |
@@ -449,6 +469,7 @@ examples in this document omit it: add
 | `PUT` | `/kubernetes/clusters/{id}/tags/{tag}` | Creates or updates a tag | Working |
 | `DELETE` | `/kubernetes/clusters/{id}/tags/{tag}` | Deletes a tag | Working |
 | `GET` | `/kubernetes/nodes/{id}` | Returns one node by UUID | Working |
+| `POST` | `/kubernetes/client-certificate` | Renews the client certificate of the request from a CSR | Only with `--client-cert-issuer`, see [docs/tls.md](docs/tls.md#client-certificate-renewal) |
 
 ### Server-sent events
 
@@ -1178,7 +1199,7 @@ there is no cross-resource rollback. The Cluster and target state checks are
 reads, not a transaction across resources: another actor can change the Cluster
 or add a worker group between validation and the target patch.
 
-The routes use the existing API key middleware. RBAC permissions must be upgraded
+The routes use the existing client certificate middleware. RBAC permissions must be upgraded
 along with the service (see Required RBAC permissions below).
 
 Every cluster and node response includes a stable `id` field: a **UUID v5**
@@ -1249,26 +1270,23 @@ unprivileged user `10001`.
 
 ## Helm installation
 
-Create the API key Secret, then install the service in the
-namespace containing the Cluster API resources. The chart serves HTTPS with a
-certificate issued by cert-manager, already present on a Cluster API management
-cluster: see [docs/tls.md](docs/tls.md) for the names to add to the certificate
-and how clients must trust it.
+Install the service in the namespace containing the Cluster API resources. The
+chart serves HTTPS with a certificate issued by cert-manager, already present on
+a Cluster API management cluster, and requires client certificates signed by a
+second, dedicated CA. It issues one for XO by default: see
+[docs/tls.md](docs/tls.md) for the names to add to the server certificate, how
+clients must trust it, and how to hand the client certificates over.
 
 ```bash
-kubectl --namespace capi-system create secret generic vmk-engine-api-key \
-  --from-literal=api-key="$(openssl rand -hex 32)"
-
 helm upgrade --install vmk-engine ./charts/vmk-engine \
   --namespace capi-system \
   --create-namespace \
-  --set apiKey.existingSecret=vmk-engine-api-key \
   --set image.repository=registry.example.com/vmk-engine \
   --set image.tag=0.1.0
 ```
 
 If the Cluster API resources are in a namespace other than the Helm release
-namespace, set `config.namespace`. This layout also keeps the TLS CA key out of
+namespace, set `config.namespace`. This layout also keeps the CA keys out of
 reach of vmk-engine, which reads every Secret of `config.namespace`:
 
 ```bash
@@ -1276,7 +1294,6 @@ helm upgrade --install vmk-engine ./charts/vmk-engine \
   --namespace services \
   --create-namespace \
   --set config.namespace=capi-system \
-  --set apiKey.existingSecret=vmk-engine-api-key \
   --set image.repository=registry.example.com/vmk-engine \
   --set image.tag=0.1.0
 ```
@@ -1297,9 +1314,6 @@ By default, the chart creates a `Role` in the target namespace and a
 | `config.address` | `0.0.0.0` | Listen address |
 | `config.port` | `8080` | Container port |
 | `config.swaggerUI` | `stoplight` | OpenAPI interface |
-| `apiKey.disabled` | `false` | Pass `--no-api-key` and serve the routes without authentication |
-| `apiKey.existingSecret` | none (required unless `apiKey.disabled`) | Secret holding the API key |
-| `apiKey.secretKey` | `api-key` | Key of the API key in that Secret |
 | `service.type` | `ClusterIP` | Service type |
 | `service.port` | `80`, `443` with TLS | Service port |
 | `rbac.create` | `true` | Create the Role and RoleBinding |
@@ -1309,6 +1323,14 @@ By default, the chart creates a `Role` in the target namespace and a
 | `tls.certManager.enabled` | `true` | Create a CA and a renewed server certificate with cert-manager |
 | `tls.existingSecret` | empty | Existing `kubernetes.io/tls` Secret, used instead of cert-manager |
 | `tls.dnsNames`, `tls.ipAddresses` | `[]` | Extra certificate names and IPs used by clients |
+| `tls.clientAuth.enabled` | `true` | Require client certificates; `false` passes `--no-client-auth` |
+| `tls.clientAuth.allowedClientNames` | `[]` | Accepted client certificate CNs, DNS SANs or URI SANs |
+| `tls.clientAuth.certManager.enabled` | `true` | Create a dedicated client CA with cert-manager |
+| `tls.clientAuth.certManager.clients` | `[xo]` | Bootstrap client certificates to issue, in `<release>-client-<name>` Secrets |
+| `tls.clientAuth.renewal.enabled` | `true` | Let clients renew their certificate through vmk-engine |
+| `tls.clientAuth.renewal.issuerRef` | the chart's client CA Issuer | cert-manager issuer signing renewals |
+| `tls.clientAuth.renewal.duration` | `720h` | Validity of renewed client certificates |
+| `tls.clientAuth.existingCASecret` | empty | Existing Secret holding the client CA bundle, used instead of cert-manager |
 | `autoscaling.enabled` | `false` | Create an HPA |
 
 See [`charts/vmk-engine/values.yaml`](charts/vmk-engine/values.yaml) for
@@ -1344,31 +1366,36 @@ It is meant to be reached by XO only, never from the Internet.
 What protects it today:
 
 - **Transport**: TLS is on by default, with a certificate from a dedicated
-  cert-manager CA. It protects the API key only if the client verifies the
-  certificate; a client that skips the check hands the key to any machine on
-  the path. See [docs/tls.md](docs/tls.md) for client setup and the risks.
-- **Authentication**: a single API key, shared by every client, on every
-  `/kubernetes` route, the event stream included. `/ping` and `/swagger/` stay
-  public.
+  cert-manager CA. The client must verify it: a client that skips the check
+  talks to any machine on the path. See [docs/tls.md](docs/tls.md) for client
+  setup and the risks.
+- **Authentication**: mutual TLS. Every `/kubernetes` route, the event stream
+  included, requires a client certificate signed by a client CA separate from
+  the server CA. The private key never leaves the client, the certificate
+  expires, and each client has its own identity, which `allowedClientNames` can
+  restrict. Clients renew their certificate through vmk-engine, which has
+  cert-manager sign it without ever holding the CA key. `/ping` and `/swagger/`
+  stay public.
 
 What it does not provide yet:
 
-- **Authorization**: whoever holds the key can do everything, including deleting
-  any cluster. There are no roles and no per-client identity.
+- **Authorization**: every accepted client can do everything, including
+  deleting any cluster. There are no per-route roles.
+- **Revocation**: there is no CRL or OCSP check. To cut a client off, remove it
+  from `allowedClientNames` (which restarts the pod) or rotate the client CA.
+  An SSE stream already open stays open until it is closed.
 - **Trusted user attribution**: `created_by_xo_user_id` is whatever the client
   sends; vmk-engine stores it but cannot check it.
-- **Key rotation without downtime**: the key is read at startup; changing it
-  means restarting the pod and updating XO at the same time.
 - **Rate limiting and audit logging.**
-
-The roadmap replaces the shared key with mutual TLS, which identifies each
-client by its certificate.
 
 ### Secrets
 
-- the API key Secret (`apiKey.existingSecret`);
-- the TLS CA Secret (`<release>-ca`), whose key can sign certificates that
-  clients accept.
+- the server CA Secret (`<release>-ca`), whose key can sign certificates that
+  clients accept;
+- the client CA Secret (`<release>-client-ca`), whose key can sign certificates
+  that vmk-engine accepts: its key is never mounted, only its certificate;
+- the bootstrap client certificate Secrets (`<release>-client-<name>`), copied
+  once to the clients, and again to recover a client whose certificate expired.
 
 vmk-engine reads every Secret of `config.namespace` to find workload
 kubeconfigs. Install the release in another namespace than the Cluster API
@@ -1388,6 +1415,10 @@ The service uses the following minimum permissions in the target namespace:
 | `vates.infrastructure.cluster.x-k8s.io` | `xoclusters`, `xomachinetemplates` | `create` |
 | `controlplane.cluster.x-k8s.io` | `kubeadmcontrolplanes` | `create`, `get`, `patch` |
 | `bootstrap.cluster.x-k8s.io` | `kubeadmconfigtemplates` | `create`, `get` |
+
+With client certificate renewal, it also needs `create`, `get` and `delete` on
+`cert-manager.io` `certificaterequests` in the release namespace; the chart
+creates a separate Role for them.
 
 `watch` is required on `clusters` and `machines` so the informer cache can
 receive Kubernetes watch events and stay current without polling.
@@ -1578,8 +1609,7 @@ Dockerfile                       multi-stage image build
 
 ## Known limitations and roadmap
 
-- replace the shared API key with mutual TLS (client certificates), which also
-  encrypts the transport and identifies each client;
+- authorize clients per route, and check client certificate revocation;
 - enrich `/nodes` Machine data with information from Kubernetes Node resources;
 - add server-side defaults and policy for cluster creation;
 - extend the existing HTTP error mapping for additional Kubernetes failure cases;

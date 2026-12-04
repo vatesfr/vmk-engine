@@ -47,4 +47,36 @@ roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
   name: {{ include "vmk-engine.fullname" . }}
+{{- if include "vmk-engine.clientCertRenewalEnabled" . }}
+---
+# Client certificate renewals: vmk-engine asks cert-manager to sign them with
+# CertificateRequests next to the client CA Issuer, then deletes them.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "vmk-engine.fullname" . }}-client-certificates
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "vmk-engine.labels" . | nindent 4 }}
+rules:
+  - apiGroups: ["cert-manager.io"]
+    resources: ["certificaterequests"]
+    verbs: ["create", "get", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "vmk-engine.fullname" . }}-client-certificates
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "vmk-engine.labels" . | nindent 4 }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "vmk-engine.serviceAccountName" . }}
+    namespace: {{ .Release.Namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "vmk-engine.fullname" . }}-client-certificates
+{{- end }}
 {{- end }}

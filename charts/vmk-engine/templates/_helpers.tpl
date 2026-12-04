@@ -51,6 +51,45 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end }}
 {{- end }}
 
+{{/* Secret and key of the client CA bundle, mounted without the CA key. */}}
+{{- define "vmk-engine.clientCASecretName" -}}
+{{- if .Values.tls.clientAuth.existingCASecret }}
+{{- .Values.tls.clientAuth.existingCASecret }}
+{{- else if .Values.tls.clientAuth.certManager.enabled }}
+{{- printf "%s-client-ca" (include "vmk-engine.fullname" .) }}
+{{- else }}
+{{- fail "tls.clientAuth.enabled requires tls.clientAuth.certManager.enabled or tls.clientAuth.existingCASecret" }}
+{{- end }}
+{{- end }}
+
+{{- define "vmk-engine.clientCASecretKey" -}}
+{{- if .Values.tls.clientAuth.existingCASecret }}
+{{- .Values.tls.clientAuth.existingCASecretKey }}
+{{- else }}
+{{- /* The CA certificate itself; the Secret also holds its key, never mounted. */ -}}
+tls.crt
+{{- end }}
+{{- end }}
+
+{{- define "vmk-engine.clientAuthEnabled" -}}
+{{- if and .Values.tls.enabled .Values.tls.clientAuth.enabled }}true{{ end }}
+{{- end }}
+
+{{- define "vmk-engine.clientCertRenewalEnabled" -}}
+{{- if and (include "vmk-engine.clientAuthEnabled" .) .Values.tls.clientAuth.renewal.enabled }}true{{ end }}
+{{- end }}
+
+{{/* Issuer that signs client certificate renewals. */}}
+{{- define "vmk-engine.clientCertIssuerName" -}}
+{{- if .Values.tls.clientAuth.renewal.issuerRef.name }}
+{{- .Values.tls.clientAuth.renewal.issuerRef.name }}
+{{- else if and .Values.tls.clientAuth.certManager.enabled (not .Values.tls.clientAuth.existingCASecret) }}
+{{- printf "%s-client-ca" (include "vmk-engine.fullname" .) }}
+{{- else }}
+{{- fail "the chart does not create the client CA: set tls.clientAuth.renewal.issuerRef.name to the cert-manager issuer of that CA, or tls.clientAuth.renewal.enabled=false" }}
+{{- end }}
+{{- end }}
+
 {{- define "vmk-engine.portName" -}}
 {{- if .Values.tls.enabled }}https{{ else }}http{{ end }}
 {{- end }}

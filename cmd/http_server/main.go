@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/go-logr/logr"
 	"github.com/spf13/cobra"
@@ -15,6 +16,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	ctrllog "sigs.k8s.io/controller-runtime/pkg/log"
 
+	"github.com/vatesfr/vmk-engine/pkg/components/client_certificate_issuer"
 	"github.com/vatesfr/vmk-engine/pkg/components/cluster_manager"
 	"github.com/vatesfr/vmk-engine/pkg/components/cluster_upgrader"
 	eventmanager "github.com/vatesfr/vmk-engine/pkg/components/event_manager"
@@ -33,7 +35,11 @@ import (
 
 const (
 	kubeClientKubeconfig = "kubeconfig"
-	apiKeyEnvVar         = "VMK_ENGINE_API_KEY" //nolint:gosec // environment variable name, not a credential
+	// clientCertificateIssueTimeout bounds the wait for cert-manager to sign a renewal.
+	clientCertificateIssueTimeout = 30 * time.Second
+	minClientCertificateDuration  = time.Hour
+	issuerKind                    = "Issuer"
+	clusterIssuerKind             = "ClusterIssuer"
 )
 
 func main() {
@@ -52,10 +58,18 @@ type options struct {
 	address    string
 	port       uint16
 	swaggerUI  string
-	noAPIKey   bool
 	tlsCert    string
 	tlsKey     string
 	noTLS      bool
+
+	clientCA           string
+	allowedClientNames []string
+	noClientAuth       bool
+
+	clientCertIssuer     string
+	clientCertIssuerKind string
+	clientCertNamespace  string
+	clientCertDuration   time.Duration
 }
 
 func newRootCommand() *cobra.Command {
@@ -66,6 +80,9 @@ func newRootCommand() *cobra.Command {
 		address:    "0.0.0.0",
 		port:       8080,
 		swaggerUI:  webserver.SwaggerUIStoplight,
+
+		clientCertIssuerKind: issuerKind,
+		clientCertDuration:   720 * time.Hour,
 	}
 
 	cmd := &cobra.Command{
@@ -89,11 +106,24 @@ func newRootCommand() *cobra.Command {
 	flags.StringVar(&opts.address, "address", opts.address, "address on which the HTTP server listens")
 	flags.Uint16VarP(&opts.port, "port", "p", opts.port, "port on which the HTTP server listens")
 	flags.StringVar(&opts.swaggerUI, "swagger-ui", opts.swaggerUI, "OpenAPI UI: swagger, stoplight or disabled")
-	flags.BoolVar(&opts.noAPIKey, "no-api-key", opts.noAPIKey,
-		"serve the /kubernetes routes without authentication instead of requiring "+apiKeyEnvVar)
 	flags.StringVar(&opts.tlsCert, "tls-cert-file", opts.tlsCert, "PEM certificate served over HTTPS, reloaded when it changes (with --tls-key-file)")
 	flags.StringVar(&opts.tlsKey, "tls-key-file", opts.tlsKey, "PEM private key of --tls-cert-file")
-	flags.BoolVar(&opts.noTLS, "no-tls", opts.noTLS, "serve plain HTTP instead of requiring --tls-cert-file and --tls-key-file")
+	flags.BoolVar(&opts.noTLS, "no-tls", opts.noTLS,
+		"serve plain HTTP, without authentication, instead of requiring --tls-cert-file and --tls-key-file")
+	flags.StringVar(&opts.clientCA, "client-ca-file", opts.clientCA,
+		"PEM CA bundle that must sign the client certificates of the /kubernetes routes, reloaded when it changes")
+	flags.StringSliceVar(&opts.allowedClientNames, "allowed-client-names", opts.allowedClientNames,
+		"client certificate CNs, DNS SANs or URI SANs accepted; empty accepts every certificate signed by --client-ca-file")
+	flags.BoolVar(&opts.noClientAuth, "no-client-auth", opts.noClientAuth,
+		"serve the /kubernetes routes over HTTPS without client certificates instead of requiring --client-ca-file")
+	flags.StringVar(&opts.clientCertIssuer, "client-cert-issuer", opts.clientCertIssuer,
+		"cert-manager issuer that signs client certificate renewals; enables POST /kubernetes/client-certificate")
+	flags.StringVar(&opts.clientCertIssuerKind, "client-cert-issuer-kind", opts.clientCertIssuerKind,
+		"kind of --client-cert-issuer: Issuer or ClusterIssuer")
+	flags.StringVar(&opts.clientCertNamespace, "client-cert-namespace", opts.clientCertNamespace,
+		"namespace of the CertificateRequests of renewals, that of --client-cert-issuer when it is an Issuer")
+	flags.DurationVar(&opts.clientCertDuration, "client-cert-duration", opts.clientCertDuration,
+		"validity of renewed client certificates")
 
 	return cmd
 }
@@ -118,26 +148,60 @@ func (o options) validate() error {
 		return fmt.Errorf("invalid --swagger-ui %q: must be swagger, stoplight or disabled", o.swaggerUI)
 	}
 	if o.noTLS {
-		if o.tlsCert != "" || o.tlsKey != "" {
-			return fmt.Errorf("--no-tls cannot be used with --tls-cert-file or --tls-key-file")
+		if o.tlsCert != "" || o.tlsKey != "" || o.clientCA != "" || len(o.allowedClientNames) > 0 {
+			return fmt.Errorf("--no-tls cannot be used with --tls-cert-file, --tls-key-file, --client-ca-file or --allowed-client-names")
 		}
-	} else if o.tlsCert == "" || o.tlsKey == "" {
+		return nil
+	}
+	if o.tlsCert == "" || o.tlsKey == "" {
 		return fmt.Errorf("--tls-cert-file and --tls-key-file are required (use --no-tls to serve plain HTTP)")
 	}
+	if o.noClientAuth {
+		if o.clientCA != "" || len(o.allowedClientNames) > 0 {
+			return fmt.Errorf("--no-client-auth cannot be used with --client-ca-file or --allowed-client-names")
+		}
+	} else if o.clientCA == "" {
+		return fmt.Errorf("--client-ca-file is required (use --no-client-auth to serve the API without authentication)")
+	}
 
+	return o.validateClientCertRenewal()
+}
+
+func (o options) validateClientCertRenewal() error {
+	if o.clientCertIssuer == "" {
+		return nil
+	}
+	if o.noTLS || o.noClientAuth {
+		return fmt.Errorf("--client-cert-issuer requires client certificate authentication (--client-ca-file)")
+	}
+	if o.clientCertIssuerKind != issuerKind && o.clientCertIssuerKind != clusterIssuerKind {
+		return fmt.Errorf("invalid --client-cert-issuer-kind %q: must be Issuer or ClusterIssuer", o.clientCertIssuerKind)
+	}
+	if o.clientCertNamespace == "" {
+		return fmt.Errorf("--client-cert-namespace is required with --client-cert-issuer")
+	}
+	if o.clientCertDuration < minClientCertificateDuration {
+		return fmt.Errorf("--client-cert-duration must be at least %s", minClientCertificateDuration)
+	}
 	return nil
 }
 
 func run(opts options) error {
-	apiKey, err := loadAPIKey(opts.noAPIKey)
-	if err != nil {
-		return err
+	// Fail before the Kubernetes caches sync rather than once the server starts.
+	switch {
+	case opts.noTLS:
+		slog.Warn("--no-tls is set: the API is served over plain HTTP without authentication")
+	case opts.noClientAuth:
+		slog.Warn("--no-client-auth is set: /kubernetes routes are served without authentication")
+	default:
+		if _, err := webserver.LoadCertPool(opts.clientCA); err != nil {
+			return err
+		}
 	}
-	if opts.noTLS {
-		slog.Warn("--no-tls is set: the API, API key included, is served over plain HTTP")
-	} else if _, err := tls.LoadX509KeyPair(opts.tlsCert, opts.tlsKey); err != nil {
-		// Fail before the Kubernetes caches sync rather than once the server starts.
-		return fmt.Errorf("load TLS certificate: %w", err)
+	if !opts.noTLS {
+		if _, err := tls.LoadX509KeyPair(opts.tlsCert, opts.tlsKey); err != nil {
+			return fmt.Errorf("load TLS certificate: %w", err)
+		}
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -193,36 +257,27 @@ func run(opts options) error {
 	}
 
 	httpServer := webserver.HttpServer{
-		Address:     opts.address,
-		Port:        opts.port,
-		SwaggerUI:   opts.swaggerUI,
-		APIKey:      apiKey,
-		TLSCertFile: opts.tlsCert,
-		TLSKeyFile:  opts.tlsKey,
+		Address:      opts.address,
+		Port:         opts.port,
+		SwaggerUI:    opts.swaggerUI,
+		TLSCertFile:  opts.tlsCert,
+		TLSKeyFile:   opts.tlsKey,
+		ClientCAFile: opts.clientCA,
+	}
+	if opts.clientCA != "" {
+		httpServer.ClientAuth = middlewares.NewClientAuth(opts.allowedClientNames)
+	}
+	if opts.clientCertIssuer != "" {
+		signer := management_kubernetes_client.NewCertificateRequestClient(k8sClient, opts.clientCertNamespace,
+			management_kubernetes_client.IssuerRef{Name: opts.clientCertIssuer, Kind: opts.clientCertIssuerKind},
+			clientCertificateIssueTimeout)
+		httpServer.ClientCertificates = client_certificate_issuer.NewClientCertificateIssuer(signer, opts.clientCertDuration)
 	}
 	if err := httpServer.Run(ctx, clusterManager, clusterUpgrader, versionManager, eventManager); err != nil {
 		return fmt.Errorf("run HTTP server: %w", err)
 	}
 
 	return nil
-}
-
-// loadAPIKey reads the API key once at startup. It is mandatory unless
-// --no-api-key explicitly disables authentication.
-func loadAPIKey(noAPIKey bool) (*middlewares.APIKey, error) {
-	value := os.Getenv(apiKeyEnvVar)
-	if noAPIKey {
-		if value != "" {
-			return nil, fmt.Errorf("--no-api-key cannot be used when %s is set", apiKeyEnvVar)
-		}
-		slog.Warn("--no-api-key is set: /kubernetes routes are served without authentication")
-		return nil, nil
-	}
-	apiKey, err := middlewares.NewAPIKey(value)
-	if err != nil {
-		return nil, fmt.Errorf("invalid %s (use --no-api-key to disable authentication): %w", apiKeyEnvVar, err)
-	}
-	return apiKey, nil
 }
 
 func buildRestConfig(clientType, kubeconfig string) (*rest.Config, *runtime.Scheme, error) {

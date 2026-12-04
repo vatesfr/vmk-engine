@@ -40,3 +40,33 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- define "vmk-engine.targetNamespace" -}}
 {{- default .Release.Namespace .Values.config.namespace }}
 {{- end }}
+
+{{- define "vmk-engine.tlsSecretName" -}}
+{{- if .Values.tls.existingSecret }}
+{{- .Values.tls.existingSecret }}
+{{- else if .Values.tls.certManager.enabled }}
+{{- printf "%s-tls" (include "vmk-engine.fullname" .) }}
+{{- else }}
+{{- fail "tls.enabled requires tls.certManager.enabled or tls.existingSecret" }}
+{{- end }}
+{{- end }}
+
+{{- define "vmk-engine.portName" -}}
+{{- if .Values.tls.enabled }}https{{ else }}http{{ end }}
+{{- end }}
+
+{{/* Probe from values, switched to HTTPS when TLS is enabled. */}}
+{{- define "vmk-engine.probe" -}}
+{{- $probe := deepCopy .probe }}
+{{- if and .root.Values.tls.enabled $probe.httpGet }}
+{{- $_ := set $probe.httpGet "scheme" "HTTPS" }}
+{{- if eq (toString $probe.httpGet.port) "http" }}
+{{- $_ := set $probe.httpGet "port" "https" }}
+{{- end }}
+{{- end }}
+{{- toYaml $probe }}
+{{- end }}
+
+{{- define "vmk-engine.servicePort" -}}
+{{- .Values.service.port | default (ternary 443 80 .Values.tls.enabled) }}
+{{- end }}

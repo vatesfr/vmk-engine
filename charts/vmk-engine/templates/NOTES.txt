@@ -1,5 +1,23 @@
 1. Forward the service locally:
-  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "vmk-engine.fullname" . }} 8080:{{ .Values.service.port }}
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "vmk-engine.fullname" . }} 8080:{{ include "vmk-engine.servicePort" . }}
 
 2. Check its health:
+{{- if .Values.tls.enabled }}
+{{- if and .Values.tls.certManager.enabled (not .Values.tls.existingSecret) }}
+  kubectl -n {{ .Release.Namespace }} get secret {{ include "vmk-engine.fullname" . }}-ca -o jsonpath='{.data.ca\.crt}' | base64 -d > vmk-engine-ca.crt
+  curl --cacert vmk-engine-ca.crt --resolve {{ include "vmk-engine.fullname" . }}:8080:127.0.0.1 https://{{ include "vmk-engine.fullname" . }}:8080/ping
+
+3. Give vmk-engine-ca.crt to the API clients (XO) so they verify the server.
+   Never configure a client to skip certificate verification: see docs/tls.md.
+{{- else }}
+  curl --cacert <your CA> --resolve <certificate name>:8080:127.0.0.1 https://<certificate name>:8080/ping
+{{- end }}
+{{- else }}
   curl http://127.0.0.1:8080/ping
+{{- end }}
+{{- if not .Values.tls.enabled }}
+
+WARNING: TLS is disabled (--no-tls): the API{{ if not .Values.apiKey.disabled }}, the API key included,{{ end }} crosses
+the network in clear. Keep it for debugging, or terminate TLS in front of the
+Service (an Ingress with tls): see docs/tls.md.
+{{- end }}

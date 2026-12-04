@@ -47,6 +47,12 @@ spec:
             {{- if .Values.apiKey.disabled }}
             - --no-api-key
             {{- end }}
+            {{- if .Values.tls.enabled }}
+            - --tls-cert-file=/etc/vmk-engine/tls/tls.crt
+            - --tls-key-file=/etc/vmk-engine/tls/tls.key
+            {{- else }}
+            - --no-tls
+            {{- end }}
           {{- if not .Values.apiKey.disabled }}
           env:
             - name: VMK_ENGINE_API_KEY
@@ -56,15 +62,28 @@ spec:
                   key: {{ .Values.apiKey.secretKey }}
           {{- end }}
           ports:
-            - name: http
+            - name: {{ include "vmk-engine.portName" . }}
               containerPort: {{ .Values.config.port }}
               protocol: TCP
           livenessProbe:
-            {{- toYaml .Values.livenessProbe | nindent 12 }}
+            {{- include "vmk-engine.probe" (dict "probe" .Values.livenessProbe "root" .) | nindent 12 }}
           readinessProbe:
-            {{- toYaml .Values.readinessProbe | nindent 12 }}
+            {{- include "vmk-engine.probe" (dict "probe" .Values.readinessProbe "root" .) | nindent 12 }}
+          {{- if .Values.tls.enabled }}
+          volumeMounts:
+            - name: tls
+              mountPath: /etc/vmk-engine/tls
+              readOnly: true
+          {{- end }}
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
+      {{- if .Values.tls.enabled }}
+      volumes:
+        # Mounted as a directory, not with subPath, so renewals reach the pod.
+        - name: tls
+          secret:
+            secretName: {{ include "vmk-engine.tlsSecretName" . }}
+      {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}

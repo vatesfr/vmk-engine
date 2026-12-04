@@ -1,0 +1,82 @@
+{{- if and .Values.tls.enabled .Values.tls.certManager.enabled (not .Values.tls.existingSecret) }}
+{{- $fullname := include "vmk-engine.fullname" . }}
+{{- $ns := .Release.Namespace }}
+# Bootstraps the CA: cert-manager needs an issuer to sign the CA certificate itself.
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: {{ $fullname }}-selfsigned
+  namespace: {{ $ns }}
+  labels:
+    {{- include "vmk-engine.labels" . | nindent 4 }}
+spec:
+  selfSigned: {}
+---
+# The CA clients trust. Long-lived, never mounted in a pod.
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ $fullname }}-ca
+  namespace: {{ $ns }}
+  labels:
+    {{- include "vmk-engine.labels" . | nindent 4 }}
+spec:
+  isCA: true
+  commonName: {{ $fullname }} CA
+  secretName: {{ $fullname }}-ca
+  duration: {{ .Values.tls.certManager.caDuration }}
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+  issuerRef:
+    name: {{ $fullname }}-selfsigned
+    kind: Issuer
+---
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: {{ $fullname }}-ca
+  namespace: {{ $ns }}
+  labels:
+    {{- include "vmk-engine.labels" . | nindent 4 }}
+spec:
+  ca:
+    secretName: {{ $fullname }}-ca
+---
+# The certificate served by vmk-engine, renewed with a new key without client changes.
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ $fullname }}-tls
+  namespace: {{ $ns }}
+  labels:
+    {{- include "vmk-engine.labels" . | nindent 4 }}
+spec:
+  secretName: {{ include "vmk-engine.tlsSecretName" . }}
+  duration: {{ .Values.tls.certManager.duration }}
+  renewBefore: {{ .Values.tls.certManager.renewBefore }}
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+    rotationPolicy: Always
+  usages:
+    - server auth
+    - digital signature
+  dnsNames:
+    - {{ $fullname }}
+    - {{ $fullname }}.{{ $ns }}
+    - {{ $fullname }}.{{ $ns }}.svc
+    - {{ $fullname }}.{{ $ns }}.svc.cluster.local
+    {{- range .Values.tls.dnsNames }}
+    - {{ . | quote }}
+    {{- end }}
+  {{- with .Values.tls.ipAddresses }}
+  ipAddresses:
+    {{- range . }}
+    - {{ . | quote }}
+    {{- end }}
+  {{- end }}
+  issuerRef:
+    name: {{ $fullname }}-ca
+    kind: Issuer
+{{- end }}

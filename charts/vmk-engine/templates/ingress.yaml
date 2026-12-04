@@ -30,7 +30,7 @@ spec:
               service:
                 name: {{ include "vmk-engine.fullname" $ }}
                 port:
-                  number: {{ $.Values.service.port }}
+                  number: {{ include "vmk-engine.servicePort" $ }}
           {{- end }}
     {{- end }}
 {{- end }}

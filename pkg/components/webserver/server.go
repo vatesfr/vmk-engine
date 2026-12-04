@@ -1,12 +1,17 @@
 package webserver
 
 import (
+	"context"
+	"crypto/tls"
+	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
 	"strconv"
 
 	"github.com/getkin/kin-openapi/openapi3"
 	"github.com/go-fuego/fuego"
+	"sigs.k8s.io/controller-runtime/pkg/certwatcher"
 
 	"github.com/vatesfr/vmk-engine/pkg/components/webserver/handlers"
 	"github.com/vatesfr/vmk-engine/pkg/components/webserver/middlewares"
@@ -25,6 +30,10 @@ type HttpServer struct {
 	Port      uint16
 	SwaggerUI string
 	APIKey    *middlewares.APIKey
+	// TLSCertFile and TLSKeyFile enable HTTPS when both are set. The files are
+	// reloaded when they change, so a renewed certificate is served without a restart.
+	TLSCertFile string
+	TLSKeyFile  string
 }
 
 func IsSwaggerUI(value string) bool {
@@ -32,10 +41,40 @@ func IsSwaggerUI(value string) bool {
 }
 
 func (httpServer HttpServer) Run(
+	ctx context.Context,
 	clusterService strategies.ForManagingClusters, clusterUpgrader strategies.ForUpgradingClusters,
 	versionService strategies.ForManagingVersions, eventService strategies.ForWatchingKubernetesEvents,
 ) error {
-	return httpServer.newServer(clusterService, clusterUpgrader, versionService, eventService).Run()
+	server := httpServer.newServer(clusterService, clusterUpgrader, versionService, eventService)
+	if httpServer.TLSCertFile == "" {
+		return server.RunContext(ctx)
+	}
+
+	tlsConfig, err := httpServer.tlsConfig(ctx)
+	if err != nil {
+		return err
+	}
+	server.TLSConfig = tlsConfig
+	// Empty file names make net/http use TLSConfig.GetCertificate.
+	return server.RunTLSContext(ctx, "", "")
+}
+
+// tlsConfig loads the certificate and keeps it in sync with its files until ctx ends.
+func (httpServer HttpServer) tlsConfig(ctx context.Context) (*tls.Config, error) {
+	watcher, err := certwatcher.New(httpServer.TLSCertFile, httpServer.TLSKeyFile)
+	if err != nil {
+		return nil, fmt.Errorf("load TLS certificate: %w", err)
+	}
+	go func() {
+		if err := watcher.Start(ctx); err != nil {
+			slog.Error("TLS certificate watcher stopped", "error", err)
+		}
+	}()
+
+	return &tls.Config{
+		MinVersion:     tls.VersionTLS12,
+		GetCertificate: watcher.GetCertificate,
+	}, nil
 }
 
 // Handler builds the complete HTTP application without opening a network

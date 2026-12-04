@@ -48,9 +48,29 @@ apiKey:
   existingSecret: ""
   secretKey: api-key
 
+# HTTPS served by vmk-engine itself. See docs/tls.md for the client side and the risks.
+tls:
+  # false passes --no-tls and serves plain HTTP, for debugging or behind a proxy
+  # that terminates TLS.
+  enabled: true
+  # Creates a dedicated CA and a server certificate signed by it, renewed automatically.
+  # cert-manager is already installed on a Cluster API management cluster.
+  certManager:
+    enabled: true
+    caDuration: 87600h  # 10 years: clients trust this CA
+    duration: 2160h     # 90 days
+    renewBefore: 720h   # 30 days
+  # Name of an existing kubernetes.io/tls Secret, used instead of cert-manager.
+  existingSecret: ""
+  # Names and IPs clients use, in addition to the in-cluster names of the Service
+  # (e.g. the node IPs of a NodePort Service).
+  dnsNames: []
+  ipAddresses: []
+
 service:
   type: ClusterIP
-  port: 80
+  # Empty means 80, or 443 when tls.enabled.
+  port: ""
   # Fixed NodePort when type is NodePort; empty lets the cluster allocate one.
   nodePort: ""
   annotations: {}

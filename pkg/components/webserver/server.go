@@ -3,6 +3,7 @@ package webserver
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -22,18 +23,25 @@ const (
 	SwaggerUISwagger   = "swagger"
 	SwaggerUIStoplight = "stoplight"
 	SwaggerUIDisabled  = "disabled"
-	apiKeyAuthScheme   = "apiKeyAuth"
 )
 
 type HttpServer struct {
 	Address   string
 	Port      uint16
 	SwaggerUI string
-	APIKey    *middlewares.APIKey
 	// TLSCertFile and TLSKeyFile enable HTTPS when both are set. The files are
 	// reloaded when they change, so a renewed certificate is served without a restart.
 	TLSCertFile string
 	TLSKeyFile  string
+	// ClientCAFile is the PEM bundle that signs the client certificates, reloaded
+	// when it changes. Requires TLS and ClientAuth.
+	ClientCAFile string
+	// ClientAuth requires a verified client certificate on the /kubernetes
+	// routes. Nil serves them without authentication.
+	ClientAuth *middlewares.ClientAuth
+	// ClientCertificates lets clients renew their certificate through
+	// POST /kubernetes/client-certificate. Nil disables the route. Requires ClientAuth.
+	ClientCertificates strategies.ForIssuingClientCertificates
 }
 
 func IsSwaggerUI(value string) bool {
@@ -45,6 +53,15 @@ func (httpServer HttpServer) Run(
 	clusterService strategies.ForManagingClusters, clusterUpgrader strategies.ForUpgradingClusters,
 	versionService strategies.ForManagingVersions, eventService strategies.ForWatchingKubernetesEvents,
 ) error {
+	if (httpServer.ClientCAFile == "") != (httpServer.ClientAuth == nil) {
+		return errors.New("ClientCAFile and ClientAuth must be set together")
+	}
+	if httpServer.ClientCAFile != "" && httpServer.TLSCertFile == "" {
+		return errors.New("client certificate authentication requires TLS")
+	}
+	if httpServer.ClientCertificates != nil && httpServer.ClientAuth == nil {
+		return errors.New("client certificate renewal requires client certificate authentication")
+	}
 	server := httpServer.newServer(clusterService, clusterUpgrader, versionService, eventService)
 	if httpServer.TLSCertFile == "" {
 		return server.RunContext(ctx)
@@ -71,10 +88,38 @@ func (httpServer HttpServer) tlsConfig(ctx context.Context) (*tls.Config, error)
 		}
 	}()
 
-	return &tls.Config{
+	config := &tls.Config{
 		MinVersion:     tls.VersionTLS12,
 		GetCertificate: watcher.GetCertificate,
-	}, nil
+	}
+	if httpServer.ClientCAFile == "" {
+		return config, nil
+	}
+
+	clientCAs, err := newClientCAReloader(httpServer.ClientCAFile)
+	if err != nil {
+		return nil, err
+	}
+	// The handshake verifies a client certificate when one is sent, but does not
+	// require it: the kubelet probes /ping without one. AuthRequired rejects the
+	// /kubernetes requests that come without a verified certificate.
+	config.ClientAuth = tls.VerifyClientCertIfGiven
+	config.GetConfigForClient = func(*tls.ClientHelloInfo) (*tls.Config, error) {
+		pool, err := clientCAs.current()
+		if err != nil {
+			return nil, err
+		}
+		return &tls.Config{
+			MinVersion:     config.MinVersion,
+			GetCertificate: watcher.GetCertificate,
+			ClientAuth:     config.ClientAuth,
+			ClientCAs:      pool,
+			// The config returned here replaces the one net/http completed with
+			// its protocols: keep HTTP/2.
+			NextProtos: []string{"h2", "http/1.1"},
+		}, nil
+	}
+	return config, nil
 }
 
 // Handler builds the complete HTTP application without opening a network
@@ -104,20 +149,15 @@ func (httpServer HttpServer) newServer(
 	server := fuego.NewServer(
 		fuego.WithAddr(net.JoinHostPort(httpServer.Address, strconv.Itoa(int(httpServer.Port)))),
 		fuego.WithoutAutoGroupTags(),
-		fuego.WithSecurity(openapi3.SecuritySchemes{
-			apiKeyAuthScheme: &openapi3.SecuritySchemeRef{Value: openapi3.NewSecurityScheme().
-				WithType("apiKey").
-				WithIn(openapi3.ParameterInHeader).
-				WithName(middlewares.APIKeyHeader).
-				WithDescription("API key sent in the `" + middlewares.APIKeyHeader + "` header.")},
-		}),
 		fuego.WithEngineOptions(
 			fuego.WithOpenAPIConfig(openAPIConfig),
 		),
 	)
 	server.OpenAPI.Description().Info.Title = "Cluster service"
 	server.OpenAPI.Description().Info.Version = "0.1.0"
-	server.OpenAPI.Description().Info.Description = "REST API for managing kubernetes clusters."
+	// OpenAPI 3.0 has no mutualTLS security scheme (added in 3.1): describe it here.
+	server.OpenAPI.Description().Info.Description = "REST API for managing kubernetes clusters.\n\n" +
+		"The /kubernetes routes require mutual TLS: a client certificate signed by the client CA of the server."
 	// Fuego's default is an absolute 30-second write deadline, which would
 	// terminate SSE connections even when heartbeats are being sent.
 	server.WriteTimeout = 0
@@ -136,13 +176,13 @@ func (httpServer HttpServer) newServer(
 	)
 
 	apiRouter := fuego.Group(server, "/kubernetes",
-		fuego.OptionTags("Clusters"), apiKeyAuthOption(), unauthorizedResponse(),
+		fuego.OptionTags("Clusters"), unauthorizedResponse(), forbiddenResponse(),
 	)
-	fuego.Use(apiRouter, middlewares.AuthRequired(httpServer.APIKey))
+	fuego.Use(apiRouter, middlewares.AuthRequired(httpServer.ClientAuth))
 	eventsRouter := fuego.Group(unwrappedServer, "/kubernetes",
-		fuego.OptionTags("Clusters"), apiKeyAuthOption(), unauthorizedResponse(),
+		fuego.OptionTags("Clusters"), unauthorizedResponse(), forbiddenResponse(),
 	)
-	fuego.Use(eventsRouter, middlewares.AuthRequired(httpServer.APIKey))
+	fuego.Use(eventsRouter, middlewares.AuthRequired(httpServer.ClientAuth))
 
 	clusterRouter := fuego.Group(
 		apiRouter,
@@ -260,17 +300,38 @@ func (httpServer HttpServer) newServer(
 	fuego.Get(apiRouter, "/tags", clusterHandler.GetAllTags)
 	fuego.Get(apiRouter, "/versions-available", versionsHandler.GetAvailableVersion)
 
+	if httpServer.ClientCertificates != nil {
+		clientCertificateHandler := handlers.NewClientCertificateHandler(httpServer.ClientCertificates)
+		fuego.Post(apiRouter, "/client-certificate", clientCertificateHandler.RenewClientCertificate,
+			fuego.OptionTags("Client certificates"),
+			fuego.OptionSummary("Renew the client certificate"),
+			fuego.OptionDescription("Signs a new certificate for the client certificate of the request. The request is a PEM "+
+				"certificate signing request for a new key, with exactly the subject and subject alternative names of the "+
+				"current certificate and no other extension. Call it before the current certificate expires: an expired "+
+				"certificate cannot authenticate."),
+			decodingResponse(),
+			fuego.OptionAddResponse(http.StatusUnprocessableEntity, "Invalid request, or identity different from the current certificate",
+				fuego.Response{Type: fuego.HTTPError{}}),
+			fuego.OptionAddResponse(http.StatusServiceUnavailable, "The issuer could not sign the certificate", fuego.Response{Type: fuego.HTTPError{}}),
+			fuego.OptionAddResponse(http.StatusGatewayTimeout, "The issuer did not sign the certificate in time", fuego.Response{Type: fuego.HTTPError{}}),
+		)
+	}
+
 	return server
 }
 
-func apiKeyAuthOption() fuego.RouteOption {
-	return fuego.OptionSecurity(openapi3.SecurityRequirement{apiKeyAuthScheme: []string{}})
+func unauthorizedResponse() fuego.RouteOption {
+	return textResponse(http.StatusUnauthorized, "No client certificate signed by the client CA")
 }
 
-func unauthorizedResponse() fuego.RouteOption {
+func forbiddenResponse() fuego.RouteOption {
+	return textResponse(http.StatusForbidden, "Client certificate not in the allowed client names")
+}
+
+func textResponse(status int, description string) fuego.RouteOption {
 	return func(r *fuego.BaseRoute) {
-		r.Operation.AddResponse(http.StatusUnauthorized, openapi3.NewResponse().
-			WithDescription("Missing or invalid API key").
+		r.Operation.AddResponse(status, openapi3.NewResponse().
+			WithDescription(description).
 			WithContent(openapi3.NewContentWithSchema(openapi3.NewStringSchema(), []string{"text/plain"})))
 	}
 }

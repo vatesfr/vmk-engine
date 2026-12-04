@@ -435,7 +435,20 @@ its own storage technology.
   Machines. Workload-cluster Node enrichment is not wired yet, although the
   machine list already exposes the Xen Orchestra VM UUID as `vm_id` when a
   valid machine `providerID` is available.
-- Authentication middleware currently lets every request through.
+- Authentication is mutual TLS. The TLS listener verifies a client certificate
+  against the client CA when one is sent, without requiring it, so that probes
+  reach `/ping`; `AuthRequired` rejects `/kubernetes` requests without a
+  verified certificate (401) or whose name is not allowed (403), and puts the
+  client identity in the request context. The client CA is reloaded when its
+  file changes. `--no-tls` and `--no-client-auth` disable it explicitly.
+- Client certificate renewal: `POST /kubernetes/client-certificate` passes the
+  verified certificate and a CSR to `ClientCertificateIssuer`
+  (`ForIssuingClientCertificates`), which refuses a request that changes the
+  identity, reuses the key or carries extensions, then delegates the signature to
+  `CertificateRequestClient` (`ForSigningCertificateRequests`). That client
+  creates a cert-manager `CertificateRequest` as unstructured data, without the
+  cert-manager module, polls it until signed, denied, failed or timed out, and
+  deletes it. vmk-engine never holds the client CA key.
 - Application errors are mapped to HTTP status codes, including validation
   (422), missing clusters or tags (404), and existing clusters (409). Other
   failures currently return 500.

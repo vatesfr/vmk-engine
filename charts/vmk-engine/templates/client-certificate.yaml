@@ -1,0 +1,73 @@
+{{- if and (include "vmk-engine.clientAuthEnabled" .) .Values.tls.clientAuth.certManager.enabled (not .Values.tls.clientAuth.existingCASecret) }}
+{{- $fullname := include "vmk-engine.fullname" . }}
+{{- $ns := .Release.Namespace }}
+{{- $clientAuth := .Values.tls.clientAuth }}
+# Bootstraps the client CA: cert-manager needs an issuer to sign the CA certificate itself.
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: {{ $fullname }}-client-selfsigned
+  namespace: {{ $ns }}
+  labels:
+    {{- include "vmk-engine.labels" . | nindent 4 }}
+spec:
+  selfSigned: {}
+---
+# Signs the client certificates. Separate from the server CA: a certificate the
+# server CA issues for anything else cannot call the API. Its key is never mounted.
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ $fullname }}-client-ca
+  namespace: {{ $ns }}
+  labels:
+    {{- include "vmk-engine.labels" . | nindent 4 }}
+spec:
+  isCA: true
+  commonName: {{ $fullname }} client CA
+  secretName: {{ $fullname }}-client-ca
+  duration: {{ $clientAuth.certManager.caDuration }}
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+  issuerRef:
+    name: {{ $fullname }}-client-selfsigned
+    kind: Issuer
+---
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: {{ $fullname }}-client-ca
+  namespace: {{ $ns }}
+  labels:
+    {{- include "vmk-engine.labels" . | nindent 4 }}
+spec:
+  ca:
+    secretName: {{ $fullname }}-client-ca
+{{- range $clientAuth.certManager.clients }}
+---
+# Client certificate of {{ . }}: tls.crt and tls.key, to copy to the client.
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ $fullname }}-client-{{ . }}
+  namespace: {{ $ns }}
+  labels:
+    {{- include "vmk-engine.labels" $ | nindent 4 }}
+spec:
+  secretName: {{ $fullname }}-client-{{ . }}
+  commonName: {{ . | quote }}
+  duration: {{ $clientAuth.certManager.duration }}
+  renewBefore: {{ $clientAuth.certManager.renewBefore }}
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+    rotationPolicy: Always
+  usages:
+    - client auth
+    - digital signature
+  issuerRef:
+    name: {{ $fullname }}-client-ca
+    kind: Issuer
+{{- end }}
+{{- end }}

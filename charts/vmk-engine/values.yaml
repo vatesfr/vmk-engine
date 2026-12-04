@@ -40,14 +40,6 @@ config:
   port: 8080
   swaggerUI: stoplight
 
-# API key required by the /kubernetes routes in the API-Key header.
-# Required: the Secret must exist in the release namespace.
-apiKey:
-  # true passes --no-api-key and serves the routes without authentication.
-  disabled: false
-  existingSecret: ""
-  secretKey: api-key
-
 # HTTPS served by vmk-engine itself. See docs/tls.md for the client side and the risks.
 tls:
   # false passes --no-tls and serves plain HTTP, for debugging or behind a proxy
@@ -66,6 +58,45 @@ tls:
   # (e.g. the node IPs of a NodePort Service).
   dnsNames: []
   ipAddresses: []
+  # Client certificates required by the /kubernetes routes (mutual TLS). Requires
+  # tls.enabled. /ping stays reachable without a certificate, for the probes.
+  clientAuth:
+    # false passes --no-client-auth and serves the routes without authentication.
+    enabled: true
+    # Client certificate CNs, DNS SANs or URI SANs (such as SPIFFE IDs) accepted;
+    # empty accepts every certificate signed by the client CA.
+    allowedClientNames: []
+    # Existing Secret holding the client CA bundle (certificates only, never a
+    # key), used instead of cert-manager: for example a customer CA.
+    existingCASecret: ""
+    existingCASecretKey: ca.crt
+    certManager:
+      # Creates a client CA, separate from the server CA so that a certificate
+      # issued for anything else cannot call the API, and its Issuer.
+      enabled: true
+      caDuration: 87600h  # 10 years
+      # One bootstrap certificate per name, in the Secret <fullname>-client-<name>:
+      # copied once to the client, which then renews its own certificate (see
+      # renewal). cert-manager keeps the Secret valid, so copying it again
+      # recovers a client whose certificate expired.
+      clients:
+        - xo
+      duration: 720h      # 30 days
+      renewBefore: 240h   # 10 days
+    # POST /kubernetes/client-certificate: a client sends a signing request for a
+    # new key, authenticated with its current certificate, and gets a new
+    # certificate with the same identity, signed by cert-manager. vmk-engine
+    # never holds the CA key. See docs/tls.md.
+    renewal:
+      enabled: true
+      # Issuer that signs renewals. Empty name uses <fullname>-client-ca, the
+      # Issuer of certManager above; set it with existingCASecret.
+      issuerRef:
+        name: ""
+        kind: Issuer
+      # Validity of renewed certificates. Clients should renew once a third of
+      # it is left.
+      duration: 720h
 
 service:
   type: ClusterIP

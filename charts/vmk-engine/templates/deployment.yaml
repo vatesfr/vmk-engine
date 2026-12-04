@@ -44,23 +44,26 @@ spec:
             - --address={{ .Values.config.address }}
             - --port={{ .Values.config.port }}
             - --swagger-ui={{ .Values.config.swaggerUI }}
-            {{- if .Values.apiKey.disabled }}
-            - --no-api-key
-            {{- end }}
             {{- if .Values.tls.enabled }}
             - --tls-cert-file=/etc/vmk-engine/tls/tls.crt
             - --tls-key-file=/etc/vmk-engine/tls/tls.key
+            {{- if include "vmk-engine.clientAuthEnabled" . }}
+            - --client-ca-file=/etc/vmk-engine/client-ca/ca.crt
+            {{- if include "vmk-engine.clientCertRenewalEnabled" . }}
+            - --client-cert-issuer={{ include "vmk-engine.clientCertIssuerName" . }}
+            - --client-cert-issuer-kind={{ .Values.tls.clientAuth.renewal.issuerRef.kind }}
+            - --client-cert-namespace={{ .Release.Namespace }}
+            - --client-cert-duration={{ .Values.tls.clientAuth.renewal.duration }}
+            {{- end }}
+            {{- with .Values.tls.clientAuth.allowedClientNames }}
+            - {{ printf "--allowed-client-names=%s" (join "," .) | quote }}
+            {{- end }}
+            {{- else }}
+            - --no-client-auth
+            {{- end }}
             {{- else }}
             - --no-tls
             {{- end }}
-          {{- if not .Values.apiKey.disabled }}
-          env:
-            - name: VMK_ENGINE_API_KEY
-              valueFrom:
-                secretKeyRef:
-                  name: {{ required "apiKey.existingSecret is required unless apiKey.disabled is true" .Values.apiKey.existingSecret }}
-                  key: {{ .Values.apiKey.secretKey }}
-          {{- end }}
           ports:
             - name: {{ include "vmk-engine.portName" . }}
               containerPort: {{ .Values.config.port }}
@@ -74,6 +77,11 @@ spec:
             - name: tls
               mountPath: /etc/vmk-engine/tls
               readOnly: true
+            {{- if include "vmk-engine.clientAuthEnabled" . }}
+            - name: client-ca
+              mountPath: /etc/vmk-engine/client-ca
+              readOnly: true
+            {{- end }}
           {{- end }}
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
@@ -83,6 +91,15 @@ spec:
         - name: tls
           secret:
             secretName: {{ include "vmk-engine.tlsSecretName" . }}
+        {{- if include "vmk-engine.clientAuthEnabled" . }}
+        # Only the CA certificate: the cert-manager CA Secret also holds the CA key.
+        - name: client-ca
+          secret:
+            secretName: {{ include "vmk-engine.clientCASecretName" . }}
+            items:
+              - key: {{ include "vmk-engine.clientCASecretKey" . }}
+                path: ca.crt
+        {{- end }}
       {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:

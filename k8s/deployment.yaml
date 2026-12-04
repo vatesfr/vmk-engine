@@ -96,12 +96,6 @@ spec:
             - --port=8080
             # Local use only: the Helm chart serves HTTPS with a cert-manager certificate.
             - --no-tls
-          env:
-            - name: VMK_ENGINE_API_KEY
-              valueFrom:
-                secretKeyRef:
-                  name: vmk-engine-api-key
-                  key: api-key
           ports:
             - name: http
               containerPort: 8080

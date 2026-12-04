@@ -7,7 +7,7 @@
   kubectl -n {{ .Release.Namespace }} get secret {{ include "vmk-engine.fullname" . }}-ca -o jsonpath='{.data.ca\.crt}' | base64 -d > vmk-engine-ca.crt
   curl --cacert vmk-engine-ca.crt --resolve {{ include "vmk-engine.fullname" . }}:8080:127.0.0.1 https://{{ include "vmk-engine.fullname" . }}:8080/ping
 
-3. Give vmk-engine-ca.crt to the API clients (XO) so they verify the server.
+   Give vmk-engine-ca.crt to the API clients (XO) so they verify the server.
    Never configure a client to skip certificate verification: see docs/tls.md.
 {{- else }}
   curl --cacert <your CA> --resolve <certificate name>:8080:127.0.0.1 https://<certificate name>:8080/ping
@@ -15,9 +15,29 @@
 {{- else }}
   curl http://127.0.0.1:8080/ping
 {{- end }}
+{{- if include "vmk-engine.clientAuthEnabled" . }}
+
+3. The /kubernetes routes require a client certificate signed by the client CA.
+{{- if and .Values.tls.clientAuth.certManager.enabled (not .Values.tls.clientAuth.existingCASecret) }}
+{{- range .Values.tls.clientAuth.certManager.clients }}
+   Bootstrap certificate of {{ . }}, to copy to that client{{ if include "vmk-engine.clientCertRenewalEnabled" $ }} once: it then renews
+   its certificate itself (POST /kubernetes/client-certificate). Copy it again
+   only if the client let its certificate expire{{ else }}, again after each
+   renewal by cert-manager{{ end }}:
+     kubectl -n {{ $.Release.Namespace }} get secret {{ include "vmk-engine.fullname" $ }}-client-{{ . }} -o jsonpath='{.data.tls\.crt}' | base64 -d > {{ . }}.crt
+     kubectl -n {{ $.Release.Namespace }} get secret {{ include "vmk-engine.fullname" $ }}-client-{{ . }} -o jsonpath='{.data.tls\.key}' | base64 -d > {{ . }}.key
+{{- end }}
+{{- end }}
+   For example:
+     curl --cacert vmk-engine-ca.crt --cert <client>.crt --key <client>.key \
+       --resolve {{ include "vmk-engine.fullname" . }}:8080:127.0.0.1 https://{{ include "vmk-engine.fullname" . }}:8080/kubernetes/versions-available
+{{- else if .Values.tls.enabled }}
+
+WARNING: client authentication is disabled (--no-client-auth): anyone who reaches
+the Service can manage the clusters.
+{{- end }}
 {{- if not .Values.tls.enabled }}
 
-WARNING: TLS is disabled (--no-tls): the API{{ if not .Values.apiKey.disabled }}, the API key included,{{ end }} crosses
-the network in clear. Keep it for debugging, or terminate TLS in front of the
-Service (an Ingress with tls): see docs/tls.md.
+WARNING: TLS is disabled (--no-tls): the API crosses the network in clear and
+without authentication. Keep it for debugging: see docs/tls.md.
 {{- end }}

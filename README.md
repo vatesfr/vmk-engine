@@ -9,10 +9,8 @@ also provides an OpenAPI specification and a Swagger UI or Stoplight Elements
 interface.
 
 > [!WARNING]
-> This project is currently a prototype. The `/kubernetes` routes are protected by
-> a single shared API key, sent with every request and protected in transit by
-> TLS (see [docs/tls.md](docs/tls.md)). Cluster creation requires a configured `cluster-defaults` ConfigMap. Do not expose the service
-> publicly as-is.
+> The API is not stable before version 1.0: it may change in breaking ways. Do
+> not expose the service publicly; see [Security](#security).
 
 ## Features
 
@@ -107,6 +105,11 @@ directly by the Kubernetes API are not covered by this mapping.
 - access to a Kubernetes cluster;
 - the Cluster API CRDs, including `clusters.cluster.x-k8s.io`;
 - permissions on `clusters`, `machines`, and `secrets` in the target namespace;
+- for cluster creation, the `cluster-defaults` ConfigMap (created by the Helm
+  chart) and the [`xo-infrastructure` ConfigMap](#xo-infrastructure-configmap)
+  (created by hand) in the target namespace;
+- cert-manager to issue the TLS certificate with the Helm chart (installed by
+  `clusterctl init` on a Cluster API management cluster);
 - optionally, Docker to build the image;
 - optionally, Helm 3 to install the chart;
 - optionally, `pre-commit` and `golangci-lint` for local quality checks.
@@ -1332,6 +1335,45 @@ With `tls.enabled=false`, the Service listens on 80 in plain HTTP:
 kubectl --namespace capi-system port-forward service/vmk-engine 8080:80
 curl http://127.0.0.1:8080/ping
 ```
+
+## Security
+
+vmk-engine is an administration API: it creates and deletes VMs and clusters.
+It is meant to be reached by XO only, never from the Internet.
+
+What protects it today:
+
+- **Transport**: TLS is on by default, with a certificate from a dedicated
+  cert-manager CA. It protects the API key only if the client verifies the
+  certificate; a client that skips the check hands the key to any machine on
+  the path. See [docs/tls.md](docs/tls.md) for client setup and the risks.
+- **Authentication**: a single API key, shared by every client, on every
+  `/kubernetes` route, the event stream included. `/ping` and `/swagger/` stay
+  public.
+
+What it does not provide yet:
+
+- **Authorization**: whoever holds the key can do everything, including deleting
+  any cluster. There are no roles and no per-client identity.
+- **Trusted user attribution**: `created_by_xo_user_id` is whatever the client
+  sends; vmk-engine stores it but cannot check it.
+- **Key rotation without downtime**: the key is read at startup; changing it
+  means restarting the pod and updating XO at the same time.
+- **Rate limiting and audit logging.**
+
+The roadmap replaces the shared key with mutual TLS, which identifies each
+client by its certificate.
+
+### Secrets
+
+- the API key Secret (`apiKey.existingSecret`);
+- the TLS CA Secret (`<release>-ca`), whose key can sign certificates that
+  clients accept.
+
+vmk-engine reads every Secret of `config.namespace` to find workload
+kubeconfigs. Install the release in another namespace than the Cluster API
+resources (see [Helm installation](#helm-installation)) so that it cannot read
+the CA key, and restrict who can read Secrets in the release namespace.
 
 ## Required RBAC permissions
 

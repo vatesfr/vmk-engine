@@ -43,7 +43,8 @@ reuse those of the CAPI providers, which `clusterctl upgrade` manages.
 
 ```bash
 helm upgrade --install vmk-engine ./charts/vmk-engine \
-  --namespace capi-system \
+  --namespace vmk-system \
+  --set config.namespace=capi-system \
   --set apiKey.existingSecret=vmk-engine-api-key \
   --set 'tls.ipAddresses={10.0.0.50}'   # names or IPs clients use, see below
 ```
@@ -71,9 +72,10 @@ Set `tls.existingSecret` to a `kubernetes.io/tls` Secret in the release
 namespace. No cert-manager object is created; renewal is yours.
 
 ```bash
-kubectl -n capi-system create secret tls vmk-engine-tls --cert=tls.crt --key=tls.key
+kubectl -n vmk-system create secret tls vmk-engine-tls --cert=tls.crt --key=tls.key
 helm upgrade --install vmk-engine ./charts/vmk-engine \
-  --namespace capi-system \
+  --namespace vmk-system \
+  --set config.namespace=capi-system \
   --set apiKey.existingSecret=vmk-engine-api-key \
   --set tls.existingSecret=vmk-engine-tls
 ```
@@ -99,7 +101,7 @@ cat > tls.ext <<'EOF'
 basicConstraints=critical,CA:FALSE
 keyUsage=critical,digitalSignature
 extendedKeyUsage=serverAuth
-subjectAltName=DNS:vmk-engine,DNS:vmk-engine.capi-system.svc,DNS:vmk-engine.capi-system.svc.cluster.local,IP:10.0.0.50
+subjectAltName=DNS:vmk-engine,DNS:vmk-engine.vmk-system.svc,DNS:vmk-engine.vmk-system.svc.cluster.local,IP:10.0.0.50
 EOF
 
 openssl x509 -req -in tls.csr -CA ca.crt -CAkey ca.key -CAcreateserial \
@@ -132,7 +134,7 @@ Keep it to `127.0.0.1` or to a proxy that terminates TLS in front of the
 Service. To inspect a server running with TLS, there is no need to turn it off:
 
 ```bash
-kubectl -n capi-system port-forward svc/vmk-engine 8443:443
+kubectl -n vmk-system port-forward svc/vmk-engine 8443:443
 curl -k -H "API-Key: $VMK_ENGINE_API_KEY" https://127.0.0.1:8443/kubernetes/clusters
 ```
 
@@ -175,8 +177,8 @@ freezes the file and stops renewals from reaching the pod.
 The 30-day margin leaves time to notice a cert-manager failure:
 
 ```bash
-kubectl -n capi-system get certificate
-kubectl -n capi-system describe certificate <release>-tls
+kubectl -n vmk-system get certificate
+kubectl -n vmk-system describe certificate <release>-tls
 ```
 
 ### CA rotation
@@ -184,7 +186,7 @@ kubectl -n capi-system describe certificate <release>-tls
 The CA lasts 10 years. Rotate it before it expires, or at once if its key may
 have leaked. Clients must trust the old and the new CA during the switch:
 
-1. Save the current CA: `kubectl -n capi-system get secret <release>-ca -o jsonpath='{.data.ca\.crt}' | base64 -d > old-ca.crt`.
+1. Save the current CA: `kubectl -n vmk-system get secret <release>-ca -o jsonpath='{.data.ca\.crt}' | base64 -d > old-ca.crt`.
 2. Delete the Secret `<release>-ca`. cert-manager issues a new CA with a new key.
 3. Give the clients a bundle of both: `cat old-ca.crt new-ca.crt > ca-bundle.crt`.
 4. Renew the server certificate so that the new CA signs it: delete the Secret
@@ -210,9 +212,11 @@ can read Secrets in the release namespace.
 
 vmk-engine itself reads Secrets (`get`, `list`, `watch`) in `config.namespace`
 to find workload kubeconfigs. When `config.namespace` is the release namespace,
-the default, vmk-engine's ServiceAccount can therefore read the CA key. To keep
-the CA out of its reach, install the release in another namespace than the CAPI
-resources and set `config.namespace` to the CAPI namespace.
+the default, vmk-engine's ServiceAccount can therefore read the CA key. The
+recommended install keeps the CA out of its reach: the release in its own
+namespace (`vmk-system` in these examples), `config.namespace` set to the CAPI
+namespace. vmk-engine keeps reading the kubeconfigs there, and gets its own
+certificate through the volume mount, which needs no Secret permission.
 
 ## Configuring clients
 
@@ -284,7 +288,7 @@ restart vmk-engine, and give XO the new key together with the CA.
 Give the client the CA certificate, the public part only:
 
 ```bash
-kubectl -n capi-system get secret <release>-ca -o jsonpath='{.data.ca\.crt}' | base64 -d > vmk-engine-ca.crt
+kubectl -n vmk-system get secret <release>-ca -o jsonpath='{.data.ca\.crt}' | base64 -d > vmk-engine-ca.crt
 ```
 
 Transmit it out of band (configuration management, a copy by the administrator),
@@ -306,7 +310,7 @@ the path at that moment would get their own certificate trusted.
 **curl**, the load-test script included:
 
 ```bash
-curl --cacert vmk-engine-ca.crt https://vmk-engine.capi-system.svc/ping
+curl --cacert vmk-engine-ca.crt https://vmk-engine.vmk-system.svc/ping
 CURL_CA_BUNDLE=vmk-engine-ca.crt VMK_URL=https://10.0.0.50:30443 hack/load-test-clusters.sh status
 ```
 

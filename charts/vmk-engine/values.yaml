@@ -40,6 +40,14 @@ config:
   port: 8080
   swaggerUI: stoplight
 
+# API key required by the /kubernetes routes in the API-Key header.
+# Required: the Secret must exist in the release namespace.
+apiKey:
+  # true passes --no-api-key and serves the routes without authentication.
+  disabled: false
+  existingSecret: ""
+  secretKey: api-key
+
 service:
   type: ClusterIP
   port: 80

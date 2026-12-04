@@ -20,6 +20,7 @@ import (
 	"github.com/vatesfr/vmk-engine/pkg/components/management_kubernetes_client"
 	versionmanager "github.com/vatesfr/vmk-engine/pkg/components/version_manager"
 	"github.com/vatesfr/vmk-engine/pkg/components/webserver"
+	"github.com/vatesfr/vmk-engine/pkg/components/webserver/middlewares"
 	"github.com/vatesfr/vmk-engine/pkg/components/workload_kubernetes_client"
 
 	"k8s.io/apimachinery/pkg/runtime"
@@ -29,7 +30,10 @@ import (
 	"k8s.io/client-go/util/homedir"
 )
 
-const kubeClientKubeconfig = "kubeconfig"
+const (
+	kubeClientKubeconfig = "kubeconfig"
+	apiKeyEnvVar         = "VMK_ENGINE_API_KEY" //nolint:gosec // environment variable name, not a credential
+)
 
 func main() {
 	// Route controller-runtime logs (e.g. API warnings) through slog instead of its stack-trace fallback.
@@ -47,6 +51,7 @@ type options struct {
 	address    string
 	port       uint16
 	swaggerUI  string
+	noAPIKey   bool
 }
 
 func newRootCommand() *cobra.Command {
@@ -80,6 +85,8 @@ func newRootCommand() *cobra.Command {
 	flags.StringVar(&opts.address, "address", opts.address, "address on which the HTTP server listens")
 	flags.Uint16VarP(&opts.port, "port", "p", opts.port, "port on which the HTTP server listens")
 	flags.StringVar(&opts.swaggerUI, "swagger-ui", opts.swaggerUI, "OpenAPI UI: swagger, stoplight or disabled")
+	flags.BoolVar(&opts.noAPIKey, "no-api-key", opts.noAPIKey,
+		"serve the /kubernetes routes without authentication instead of requiring "+apiKeyEnvVar)
 
 	return cmd
 }
@@ -108,6 +115,11 @@ func (o options) validate() error {
 }
 
 func run(opts options) error {
+	apiKey, err := loadAPIKey(opts.noAPIKey)
+	if err != nil {
+		return err
+	}
+
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -164,12 +176,31 @@ func run(opts options) error {
 		Address:   opts.address,
 		Port:      opts.port,
 		SwaggerUI: opts.swaggerUI,
+		APIKey:    apiKey,
 	}
 	if err := httpServer.Run(clusterManager, clusterUpgrader, versionManager, eventManager); err != nil {
 		return fmt.Errorf("run HTTP server: %w", err)
 	}
 
 	return nil
+}
+
+// loadAPIKey reads the API key once at startup. It is mandatory unless
+// --no-api-key explicitly disables authentication.
+func loadAPIKey(noAPIKey bool) (*middlewares.APIKey, error) {
+	value := os.Getenv(apiKeyEnvVar)
+	if noAPIKey {
+		if value != "" {
+			return nil, fmt.Errorf("--no-api-key cannot be used when %s is set", apiKeyEnvVar)
+		}
+		slog.Warn("--no-api-key is set: /kubernetes routes are served without authentication")
+		return nil, nil
+	}
+	apiKey, err := middlewares.NewAPIKey(value)
+	if err != nil {
+		return nil, fmt.Errorf("invalid %s (use --no-api-key to disable authentication): %w", apiKeyEnvVar, err)
+	}
+	return apiKey, nil
 }
 
 func buildRestConfig(clientType, kubeconfig string) (*rest.Config, *runtime.Scheme, error) {

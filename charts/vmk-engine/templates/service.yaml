@@ -12,10 +12,10 @@ metadata:
 spec:
   type: {{ .Values.service.type }}
   ports:
-    - port: {{ .Values.service.port }}
-      targetPort: http
+    - port: {{ include "vmk-engine.servicePort" . }}
+      targetPort: {{ include "vmk-engine.portName" . }}
       protocol: TCP
-      name: http
+      name: {{ include "vmk-engine.portName" . }}
       {{- with .Values.service.nodePort }}
       nodePort: {{ . }}
       {{- end }}

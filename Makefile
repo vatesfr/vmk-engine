@@ -33,4 +33,5 @@ run-local: ## Run the application locally
 		--kubeconfig="$(HOME)/.kube/config" \
 		--namespace=default \
 		--address=127.0.0.1 \
-		--port=8080
+		--port=8080 \
+		--no-tls

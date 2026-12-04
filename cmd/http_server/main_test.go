@@ -26,3 +26,30 @@ func TestLoadAPIKey(t *testing.T) {
 		})
 	}
 }
+
+func TestValidateTLSFlags(t *testing.T) {
+	const certFile, keyFile = "tls.crt", "tls.key"
+	for name, tc := range map[string]struct {
+		cert, key string
+		noTLS     bool
+		wantErr   bool
+	}{
+		"cert and key":         {cert: certFile, key: keyFile},
+		"nothing":              {wantErr: true},
+		"cert only":            {cert: certFile, wantErr: true},
+		"key only":             {key: keyFile, wantErr: true},
+		"no-tls":               {noTLS: true},
+		"no-tls and cert file": {cert: certFile, key: keyFile, noTLS: true, wantErr: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			opts := options{
+				kubeClient: kubeClientKubeconfig, kubeconfig: "config", namespace: "default",
+				address: "0.0.0.0", port: 8080, swaggerUI: "stoplight",
+				tlsCert: tc.cert, tlsKey: tc.key, noTLS: tc.noTLS,
+			}
+			if err := opts.validate(); (err != nil) != tc.wantErr {
+				t.Fatalf("err = %v, wantErr %v", err, tc.wantErr)
+			}
+		})
+	}
+}

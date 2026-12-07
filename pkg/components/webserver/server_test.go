@@ -2,14 +2,26 @@ package webserver
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
+	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gofrs/uuid"
 	"github.com/stretchr/testify/assert"
@@ -1277,4 +1289,65 @@ func TestUpgradeHTTPRejectsInvalidUUID(t *testing.T) {
 	(HttpServer{SwaggerUI: SwaggerUIDisabled}).Handler(nil, upgrader, versionmanager.NewVersionManager(), eventmanager.NewEventManager()).ServeHTTP(rec, req)
 	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
 	// Invalid UUIDs must be rejected before calling the upgrader.
+}
+
+// writeServerCert writes a self-signed 127.0.0.1 certificate identified by serial.
+func writeServerCert(t *testing.T, certFile, keyFile string, serial int64) *x509.Certificate {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	template := &x509.Certificate{
+		SerialNumber: big.NewInt(serial),
+		Subject:      pkix.Name{CommonName: "vmk-engine"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
+	require.NoError(t, err)
+	keyDER, err := x509.MarshalECPrivateKey(key)
+	require.NoError(t, err)
+	// Write the key first: the watcher reloads on the certificate change.
+	require.NoError(t, os.WriteFile(keyFile, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}), 0o600))
+	require.NoError(t, os.WriteFile(certFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600))
+	cert, err := x509.ParseCertificate(der)
+	require.NoError(t, err)
+	return cert
+}
+
+// A renewed certificate must be served without a restart: otherwise the pod keeps
+// the old one until it expires, and clients fail months after the deployment.
+func TestTLSConfigReloadsRenewedCertificate(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	dir := t.TempDir()
+	certFile, keyFile := filepath.Join(dir, "tls.crt"), filepath.Join(dir, "tls.key")
+	roots := x509.NewCertPool()
+	roots.AddCert(writeServerCert(t, certFile, keyFile, 1))
+
+	tlsConfig, err := HttpServer{TLSCertFile: certFile, TLSKeyFile: keyFile}.tlsConfig(ctx)
+	require.NoError(t, err)
+	// Serve as Run does: TLSConfig only, no certificate file names.
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	server := &http.Server{Handler: http.NotFoundHandler(), TLSConfig: tlsConfig, ReadHeaderTimeout: time.Second}
+	go func() { _ = server.ServeTLS(listener, "", "") }()
+	defer func() { _ = server.Close() }()
+
+	client := &http.Client{Transport: &http.Transport{
+		TLSClientConfig:   &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12},
+		DisableKeepAlives: true,
+	}}
+	servedSerial := func() int64 {
+		resp, err := client.Get("https://" + listener.Addr().String())
+		require.NoError(t, err)
+		defer func() { _ = resp.Body.Close() }()
+		return resp.TLS.PeerCertificates[0].SerialNumber.Int64()
+	}
+
+	assert.Equal(t, int64(1), servedSerial())
+	roots.AddCert(writeServerCert(t, certFile, keyFile, 2))
+	assert.Eventually(t, func() bool { return servedSerial() == 2 }, 15*time.Second, 100*time.Millisecond)
 }

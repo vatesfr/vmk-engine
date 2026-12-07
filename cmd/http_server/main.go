@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"log/slog"
 	"os"
@@ -52,6 +53,9 @@ type options struct {
 	port       uint16
 	swaggerUI  string
 	noAPIKey   bool
+	tlsCert    string
+	tlsKey     string
+	noTLS      bool
 }
 
 func newRootCommand() *cobra.Command {
@@ -87,6 +91,9 @@ func newRootCommand() *cobra.Command {
 	flags.StringVar(&opts.swaggerUI, "swagger-ui", opts.swaggerUI, "OpenAPI UI: swagger, stoplight or disabled")
 	flags.BoolVar(&opts.noAPIKey, "no-api-key", opts.noAPIKey,
 		"serve the /kubernetes routes without authentication instead of requiring "+apiKeyEnvVar)
+	flags.StringVar(&opts.tlsCert, "tls-cert-file", opts.tlsCert, "PEM certificate served over HTTPS, reloaded when it changes (with --tls-key-file)")
+	flags.StringVar(&opts.tlsKey, "tls-key-file", opts.tlsKey, "PEM private key of --tls-cert-file")
+	flags.BoolVar(&opts.noTLS, "no-tls", opts.noTLS, "serve plain HTTP instead of requiring --tls-cert-file and --tls-key-file")
 
 	return cmd
 }
@@ -110,6 +117,13 @@ func (o options) validate() error {
 	if !webserver.IsSwaggerUI(o.swaggerUI) {
 		return fmt.Errorf("invalid --swagger-ui %q: must be swagger, stoplight or disabled", o.swaggerUI)
 	}
+	if o.noTLS {
+		if o.tlsCert != "" || o.tlsKey != "" {
+			return fmt.Errorf("--no-tls cannot be used with --tls-cert-file or --tls-key-file")
+		}
+	} else if o.tlsCert == "" || o.tlsKey == "" {
+		return fmt.Errorf("--tls-cert-file and --tls-key-file are required (use --no-tls to serve plain HTTP)")
+	}
 
 	return nil
 }
@@ -118,6 +132,12 @@ func run(opts options) error {
 	apiKey, err := loadAPIKey(opts.noAPIKey)
 	if err != nil {
 		return err
+	}
+	if opts.noTLS {
+		slog.Warn("--no-tls is set: the API, API key included, is served over plain HTTP")
+	} else if _, err := tls.LoadX509KeyPair(opts.tlsCert, opts.tlsKey); err != nil {
+		// Fail before the Kubernetes caches sync rather than once the server starts.
+		return fmt.Errorf("load TLS certificate: %w", err)
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -173,12 +193,14 @@ func run(opts options) error {
 	}
 
 	httpServer := webserver.HttpServer{
-		Address:   opts.address,
-		Port:      opts.port,
-		SwaggerUI: opts.swaggerUI,
-		APIKey:    apiKey,
+		Address:     opts.address,
+		Port:        opts.port,
+		SwaggerUI:   opts.swaggerUI,
+		APIKey:      apiKey,
+		TLSCertFile: opts.tlsCert,
+		TLSKeyFile:  opts.tlsKey,
 	}
-	if err := httpServer.Run(clusterManager, clusterUpgrader, versionManager, eventManager); err != nil {
+	if err := httpServer.Run(ctx, clusterManager, clusterUpgrader, versionManager, eventManager); err != nil {
 		return fmt.Errorf("run HTTP server: %w", err)
 	}
 

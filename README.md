@@ -9,10 +9,8 @@ also provides an OpenAPI specification and a Swagger UI or Stoplight Elements
 interface.
 
 > [!WARNING]
-> This project is currently a prototype. The `/kubernetes` routes are protected by
-> a single shared API key, sent with every request and protected in transit by
-> TLS (see [docs/tls.md](docs/tls.md)). Cluster creation requires a configured `cluster-defaults` ConfigMap. Do not expose the service
-> publicly as-is.
+> The API is not stable before version 1.0: it may change in breaking ways. Do
+> not expose the service publicly; see [Security](#security).
 
 ## Features
 
@@ -107,6 +105,11 @@ directly by the Kubernetes API are not covered by this mapping.
 - access to a Kubernetes cluster;
 - the Cluster API CRDs, including `clusters.cluster.x-k8s.io`;
 - permissions on `clusters`, `machines`, and `secrets` in the target namespace;
+- for cluster creation, the `cluster-defaults` ConfigMap (created by the Helm
+  chart) and the [`xo-infrastructure` ConfigMap](#xo-infrastructure-configmap)
+  (created by hand) in the target namespace;
+- cert-manager to issue the TLS certificate with the Helm chart (installed by
+  `clusterctl init` on a Cluster API management cluster);
 - optionally, Docker to build the image;
 - optionally, Helm 3 to install the chart;
 - optionally, `pre-commit` and `golangci-lint` for local quality checks.
@@ -1246,37 +1249,35 @@ unprivileged user `10001`.
 
 ## Helm installation
 
-Create the API key Secret, then install the service in the
+Install the release in its own namespace, and point `config.namespace` at the
 namespace containing the Cluster API resources. The chart serves HTTPS with a
 certificate issued by cert-manager, already present on a Cluster API management
 cluster: see [docs/tls.md](docs/tls.md) for the names to add to the certificate
 and how clients must trust it.
 
 ```bash
-kubectl --namespace capi-system create secret generic vmk-engine-api-key \
+kubectl create namespace vmk-system
+kubectl --namespace vmk-system create secret generic vmk-engine-api-key \
   --from-literal=api-key="$(openssl rand -hex 32)"
 
 helm upgrade --install vmk-engine ./charts/vmk-engine \
-  --namespace capi-system \
-  --create-namespace \
-  --set apiKey.existingSecret=vmk-engine-api-key \
-  --set image.repository=registry.example.com/vmk-engine \
-  --set image.tag=0.1.0
-```
-
-If the Cluster API resources are in a namespace other than the Helm release
-namespace, set `config.namespace`. This layout also keeps the TLS CA key out of
-reach of vmk-engine, which reads every Secret of `config.namespace`:
-
-```bash
-helm upgrade --install vmk-engine ./charts/vmk-engine \
-  --namespace services \
-  --create-namespace \
+  --namespace vmk-system \
   --set config.namespace=capi-system \
   --set apiKey.existingSecret=vmk-engine-api-key \
   --set image.repository=registry.example.com/vmk-engine \
   --set image.tag=0.1.0
 ```
+
+vmk-engine needs to read every Secret of `config.namespace`, where Cluster API
+stores the workload kubeconfigs. With two namespaces it keeps that access, while
+the Secrets of the release (the TLS CA key, the API key) stay in `vmk-system`,
+where it has no Secret permission. The pod still gets its own certificate and
+API key: Kubernetes mounts them, which needs no RBAC permission.
+
+Installing everything in the Cluster API namespace also works, by leaving
+`config.namespace` empty, but vmk-engine can then read the TLS CA key: whoever
+compromises the pod could sign certificates that clients accept, for as long as
+the CA lives.
 
 By default, the chart creates a `Role` in the target namespace and a
 `RoleBinding` for the release ServiceAccount. Disable this behavior with
@@ -1317,8 +1318,8 @@ The Service listens on 443 and the certificate names the Service, not
 `127.0.0.1`:
 
 ```bash
-kubectl --namespace capi-system get secret vmk-engine-ca -o jsonpath='{.data.ca\.crt}' | base64 -d > vmk-engine-ca.crt
-kubectl --namespace capi-system port-forward service/vmk-engine 8443:443
+kubectl --namespace vmk-system get secret vmk-engine-ca -o jsonpath='{.data.ca\.crt}' | base64 -d > vmk-engine-ca.crt
+kubectl --namespace vmk-system port-forward service/vmk-engine 8443:443
 curl --cacert vmk-engine-ca.crt --resolve vmk-engine:8443:127.0.0.1 https://vmk-engine:8443/ping
 ```
 
@@ -1329,9 +1330,48 @@ itself encrypted and ends on your machine, never for a client across the network
 With `tls.enabled=false`, the Service listens on 80 in plain HTTP:
 
 ```bash
-kubectl --namespace capi-system port-forward service/vmk-engine 8080:80
+kubectl --namespace vmk-system port-forward service/vmk-engine 8080:80
 curl http://127.0.0.1:8080/ping
 ```
+
+## Security
+
+vmk-engine is an administration API: it creates and deletes VMs and clusters.
+It is meant to be reached by XO only, never from the Internet.
+
+What protects it today:
+
+- **Transport**: TLS is on by default, with a certificate from a dedicated
+  cert-manager CA. It protects the API key only if the client verifies the
+  certificate; a client that skips the check hands the key to any machine on
+  the path. See [docs/tls.md](docs/tls.md) for client setup and the risks.
+- **Authentication**: a single API key, shared by every client, on every
+  `/kubernetes` route, the event stream included. `/ping` and `/swagger/` stay
+  public.
+
+What it does not provide yet:
+
+- **Authorization**: whoever holds the key can do everything, including deleting
+  any cluster. There are no roles and no per-client identity.
+- **Trusted user attribution**: `created_by_xo_user_id` is whatever the client
+  sends; vmk-engine stores it but cannot check it.
+- **Key rotation without downtime**: the key is read at startup; changing it
+  means restarting the pod and updating XO at the same time.
+- **Rate limiting and audit logging.**
+
+The roadmap replaces the shared key with mutual TLS, which identifies each
+client by its certificate.
+
+### Secrets
+
+- the API key Secret (`apiKey.existingSecret`);
+- the TLS CA Secret (`<release>-ca`), whose key can sign certificates that
+  clients accept.
+
+vmk-engine reads every Secret of `config.namespace` to find workload
+kubeconfigs. The recommended layout (see [Helm installation](#helm-installation))
+keeps the release Secrets in their own namespace so that it cannot read the CA
+key; restrict who can read Secrets there.
 
 ## Required RBAC permissions
 

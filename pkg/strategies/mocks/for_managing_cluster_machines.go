@@ -129,3 +129,17 @@ func (mr *MockForManagingClusterMachinesMockRecorder) SetMachinePaused(ctx, clus
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetMachinePaused", reflect.TypeOf((*MockForManagingClusterMachines)(nil).SetMachinePaused), ctx, clusterID, machineID, paused)
 }
+
+// SetNodeState mocks base method.
+func (m *MockForManagingClusterMachines) SetNodeState(ctx context.Context, clusterID, machineID uuid.UUID, state strategies.WorkloadNodeState) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "SetNodeState", ctx, clusterID, machineID, state)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// SetNodeState indicates an expected call of SetNodeState.
+func (mr *MockForManagingClusterMachinesMockRecorder) SetNodeState(ctx, clusterID, machineID, state any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetNodeState", reflect.TypeOf((*MockForManagingClusterMachines)(nil).SetNodeState), ctx, clusterID, machineID, state)
+}

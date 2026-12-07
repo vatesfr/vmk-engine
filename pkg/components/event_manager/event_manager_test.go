@@ -194,6 +194,8 @@ func TestBusinessTransitions(t *testing.T) {
 		},
 		{"node vm id", nodeObservation, func(r *strategies.KubernetesResourceObservation) { r.Node.VMID = ptr.To(uuid.Must(uuid.NewV4())) }, testNodeUpdatedEvent},
 		{"node ips", nodeObservation, func(r *strategies.KubernetesResourceObservation) { r.Node.IPs = []string{"10.0.0.1"} }, testNodeUpdatedEvent},
+		{"node cordon", nodeObservation, func(r *strategies.KubernetesResourceObservation) { r.Node.IsCordon = ptr.To(true) }, testNodeUpdatedEvent},
+		{"node draining", nodeObservation, func(r *strategies.KubernetesResourceObservation) { r.Node.IsDraining = ptr.To(true) }, testNodeUpdatedEvent},
 		{"node phase", nodeObservation, func(r *strategies.KubernetesResourceObservation) { r.Node.Status = testProvisionedPhase }, testNodeUpdatedEvent},
 		{"cluster endpoint", clusterObservation, func(r *strategies.KubernetesResourceObservation) {
 			r.Cluster.ControlPlaneEndpoint = "https://10.0.0.1:6443"

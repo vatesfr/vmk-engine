@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"sort"
+	"strconv"
 
 	"github.com/gofrs/uuid"
 	"github.com/samber/lo"
@@ -17,6 +18,7 @@ import (
 	uuids "github.com/vatesfr/vmk-engine/pkg/helpers/uuids"
 	"github.com/vatesfr/vmk-engine/pkg/strategies"
 
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -26,6 +28,11 @@ const (
 	workerRole     = "worker"
 	unknownStatus  = "Unknown"
 	unknownVersion = "unknown"
+
+	// The workload Node state last set by this service. Machines carry it so
+	// that node events report it; workload reads take precedence in REST.
+	nodeCordonAnnotation   = "vmk.vates.tech/cordon"
+	nodeDrainingAnnotation = "vmk.vates.tech/draining"
 )
 
 type MachineClient struct {
@@ -180,6 +187,8 @@ func toClusterNodeInfo(machine *capiv1.Machine) strategies.ClusterNodeInfo {
 
 	_, paused := machine.Annotations[capiv1.PausedAnnotation]
 	return strategies.ClusterNodeInfo{
+		IsCordon:      boolAnnotation(machine, nodeCordonAnnotation),
+		IsDraining:    boolAnnotation(machine, nodeDrainingAnnotation),
 		IsDeleting:    !machine.DeletionTimestamp.IsZero(),
 		ID:            uuids.NodeID(clusterName, machine.Name),
 		Paused:        paused,
@@ -192,6 +201,15 @@ func toClusterNodeInfo(machine *capiv1.Machine) strategies.ClusterNodeInfo {
 		ParentCluster: uuids.ClusterID(clusterName),
 		Version:       machineVersion(machine),
 	}
+}
+
+// boolAnnotation returns nil when the annotation is missing or malformed.
+func boolAnnotation(machine *capiv1.Machine, key string) *bool {
+	value, err := strconv.ParseBool(machine.Annotations[key])
+	if err != nil {
+		return nil
+	}
+	return &value
 }
 
 // machineVersion returns the desired Machine version, falling back to the
@@ -323,6 +341,40 @@ func (m MachineClient) setMachinePaused(ctx context.Context, clusterID, machineI
 	}
 	if err := m.kubernetesClient.Patch(ctx, machine, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
 		return pausePatchError(err, strategies.ErrNodeNotFound)
+	}
+	return nil
+}
+
+// SetNodeState records the workload Node state on its Machine annotations.
+// A nil field keeps its current annotation.
+func (m MachineClient) SetNodeState(ctx context.Context, clusterID, machineID uuid.UUID, state strategies.WorkloadNodeState) error {
+	if err := m.validateMachineMutationInput(clusterID, machineID); err != nil {
+		return err
+	}
+	machine, err := m.getMachineByUUIDInCluster(ctx, clusterID, machineID)
+	if err != nil {
+		return err
+	}
+	before := machine.DeepCopy()
+	for key, value := range map[string]*bool{nodeCordonAnnotation: state.IsCordon, nodeDrainingAnnotation: state.IsDraining} {
+		if value == nil {
+			continue
+		}
+		if machine.Annotations == nil {
+			machine.Annotations = make(map[string]string)
+		}
+		machine.Annotations[key] = strconv.FormatBool(*value)
+	}
+	if equality.Semantic.DeepEqual(before.Annotations, machine.Annotations) {
+		return nil
+	}
+	// A merge patch only sends these annotations: it cannot overwrite a
+	// concurrent change to other fields, so no optimistic lock is needed.
+	if err := m.kubernetesClient.Patch(ctx, machine, client.MergeFrom(before)); err != nil {
+		if apierrors.IsNotFound(err) {
+			return fmt.Errorf("%w: %w", strategies.ErrNodeNotFound, err)
+		}
+		return fmt.Errorf("patch Machine %s node state: %w", client.ObjectKeyFromObject(machine), err)
 	}
 	return nil
 }

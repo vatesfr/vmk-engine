@@ -150,7 +150,8 @@ func run(opts options) error {
 		workloadClient,
 	)
 	eventManager := eventmanager.NewEventManager()
-	stopEvents, err := eventManager.Start(ctx, management_kubernetes_client.NewEventClient(informerCache, opts.namespace))
+	nodeWatcher := workload_kubernetes_client.NewNodeWatcher(ctx, k8sSecretClient)
+	stopEvents, err := eventManager.Start(ctx, management_kubernetes_client.NewEventClient(informerCache, opts.namespace, nodeWatcher))
 	if err != nil {
 		return fmt.Errorf("observe Kubernetes events: %w", err)
 	}

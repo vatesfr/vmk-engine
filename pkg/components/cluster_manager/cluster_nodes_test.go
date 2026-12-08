@@ -6,7 +6,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gofrs/uuid"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
@@ -25,24 +24,7 @@ const (
 	nodeActionCluster = "cluster"
 )
 
-func nodeState(cordon, draining *bool) strategies.WorkloadNodeState {
-	return strategies.WorkloadNodeState{IsCordon: cordon, IsDraining: draining}
-}
-
-// The recorded states are written in order, even once the request is canceled.
-func expectNodeStates(t *testing.T, machines *mocks.MockForManagingClusterMachines, states ...strategies.WorkloadNodeState) {
-	var calls []any
-	for _, state := range states {
-		calls = append(calls, machines.EXPECT().SetNodeState(gomock.Any(), clusterUUID, deleteNodeUUID, state).DoAndReturn(
-			func(ctx context.Context, _, _ uuid.UUID, _ strategies.WorkloadNodeState) error {
-				require.NoError(t, ctx.Err())
-				return nil
-			}))
-	}
-	gomock.InOrder(calls...)
-}
-
-func TestNodeOperationsRecordTheNodeStateOnTheMachine(t *testing.T) {
+func TestNodeOperationsResolveMachineBeforeCallingWorkload(t *testing.T) {
 	for _, action := range []string{cordonAction, "uncordon", "drain"} {
 		t.Run(action, func(t *testing.T) {
 			ctrl := gomock.NewController(t)
@@ -50,70 +32,18 @@ func TestNodeOperationsRecordTheNodeStateOnTheMachine(t *testing.T) {
 			machines := mocks.NewMockForManagingClusterMachines(ctrl)
 			workload := mocks.NewMockForManagingWorkloadResources(ctrl)
 			resources.EXPECT().GetByUUID(gomock.Any(), clusterUUID).Return(strategies.ClusterInfo{Name: nodeActionCluster, ID: clusterUUID}, nil)
-			machines.EXPECT().GetNodeName(gomock.Any(), clusterUUID, deleteNodeUUID).Return(deleteNodeName, nil)
+			machines.EXPECT().GetNodeName(gomock.Any(), clusterUUID, deleteNodeUUID).Return("node", nil)
 			manager := cluster_manager.NewClusterManager(resources, nil, machines, nil, nil, workload)
-			ctx, cancel := context.WithCancel(t.Context())
 			if action == "drain" {
 				options := strategies.DrainOptions{Timeout: time.Minute, IgnoreDaemonSets: true}
-				expectNodeStates(t, machines, nodeState(ptr.To(true), ptr.To(true)), nodeState(ptr.To(true), ptr.To(false)))
-				workload.EXPECT().Drain(gomock.Any(), nodeActionCluster, deleteNodeName, options).DoAndReturn(
-					func(context.Context, string, string, strategies.DrainOptions) error { cancel(); return nil })
-				require.NoError(t, manager.DrainClusterNode(ctx, clusterUUID, deleteNodeUUID, options))
+				workload.EXPECT().Drain(gomock.Any(), nodeActionCluster, "node", options)
+				require.NoError(t, manager.DrainClusterNode(t.Context(), clusterUUID, deleteNodeUUID, options))
 			} else {
-				cordoned := action == cordonAction
-				expectNodeStates(t, machines, nodeState(ptr.To(cordoned), ptr.To(false)))
-				workload.EXPECT().SetCordon(gomock.Any(), nodeActionCluster, deleteNodeName, cordoned).DoAndReturn(
-					func(context.Context, string, string, bool) error { cancel(); return nil })
-				require.NoError(t, manager.SetClusterNodeCordon(ctx, clusterUUID, deleteNodeUUID, cordoned))
+				workload.EXPECT().SetCordon(gomock.Any(), nodeActionCluster, "node", action == cordonAction)
+				require.NoError(t, manager.SetClusterNodeCordon(t.Context(), clusterUUID, deleteNodeUUID, action == cordonAction))
 			}
 		})
 	}
-}
-
-func TestFailedDrainRecordsTheCordonReadAfterwards(t *testing.T) {
-	for _, tc := range []struct {
-		name       string
-		states     map[string]strategies.WorkloadNodeState
-		readErr    error
-		wantCordon *bool
-	}{
-		{"cordoned", map[string]strategies.WorkloadNodeState{deleteNodeName: nodeState(ptr.To(true), nil)}, nil, ptr.To(true)},
-		{"not cordoned", map[string]strategies.WorkloadNodeState{deleteNodeName: nodeState(ptr.To(false), ptr.To(false))}, nil, ptr.To(false)},
-		{"unreachable", nil, errOffline, nil},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			ctrl := gomock.NewController(t)
-			resources := mocks.NewMockForManagingClusterResources(ctrl)
-			machines := mocks.NewMockForManagingClusterMachines(ctrl)
-			workload := mocks.NewMockForManagingWorkloadResources(ctrl)
-			resources.EXPECT().GetByUUID(gomock.Any(), clusterUUID).Return(strategies.ClusterInfo{Name: nodeActionCluster, ID: clusterUUID}, nil)
-			machines.EXPECT().GetNodeName(gomock.Any(), clusterUUID, deleteNodeUUID).Return(deleteNodeName, nil)
-			expectNodeStates(t, machines, nodeState(ptr.To(true), ptr.To(true)), nodeState(tc.wantCordon, ptr.To(false)))
-			workload.EXPECT().Drain(gomock.Any(), nodeActionCluster, deleteNodeName, gomock.Any()).Return(strategies.ErrDrainTimeout)
-			workload.EXPECT().GetNodeStates(gomock.Any(), nodeActionCluster).Return(tc.states, tc.readErr)
-			manager := cluster_manager.NewClusterManager(resources, nil, machines, nil, nil, workload)
-			require.ErrorIs(t, manager.DrainClusterNode(t.Context(), clusterUUID, deleteNodeUUID, strategies.DrainOptions{}), strategies.ErrDrainTimeout)
-		})
-	}
-}
-
-func TestCordonResultDoesNotDependOnTheMachineAnnotation(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	resources := mocks.NewMockForManagingClusterResources(ctrl)
-	machines := mocks.NewMockForManagingClusterMachines(ctrl)
-	workload := mocks.NewMockForManagingWorkloadResources(ctrl)
-	resources.EXPECT().GetByUUID(gomock.Any(), clusterUUID).Return(strategies.ClusterInfo{Name: nodeActionCluster, ID: clusterUUID}, nil).Times(2)
-	machines.EXPECT().GetNodeName(gomock.Any(), clusterUUID, deleteNodeUUID).Return(deleteNodeName, nil).Times(2)
-	manager := cluster_manager.NewClusterManager(resources, nil, machines, nil, nil, workload)
-
-	workload.EXPECT().SetCordon(gomock.Any(), nodeActionCluster, deleteNodeName, true).Return(strategies.ErrWorkloadUnavailable)
-	require.ErrorIs(t, manager.SetClusterNodeCordon(t.Context(), clusterUUID, deleteNodeUUID, true), strategies.ErrWorkloadUnavailable,
-		"a failed cordon records nothing")
-
-	workload.EXPECT().SetCordon(gomock.Any(), nodeActionCluster, deleteNodeName, true)
-	machines.EXPECT().SetNodeState(gomock.Any(), clusterUUID, deleteNodeUUID, gomock.Any()).Return(errOffline)
-	require.NoError(t, manager.SetClusterNodeCordon(t.Context(), clusterUUID, deleteNodeUUID, true),
-		"the Node is cordoned even if the Machine cannot record it")
 }
 
 func TestNodeOperationStopsWhenMachineCannotBeResolved(t *testing.T) {
@@ -132,10 +62,9 @@ func TestNodeEnrichmentGroupsReadsAndPreservesUnknown(t *testing.T) {
 	machines := mocks.NewMockForManagingClusterMachines(ctrl)
 	states := mocks.NewMockForManagingWorkloadResources(ctrl)
 	machines.EXPECT().GetAllMachines(gomock.Any()).Return([]strategies.ClusterNodeInfo{
-		{Name: "m1", NodeName: "n1", ParentCluster: uuids.ClusterID(clusterName), IsCordon: ptr.To(false), IsDraining: ptr.To(false)},
+		{Name: "m1", NodeName: "n1", ParentCluster: uuids.ClusterID(clusterName)},
 		{Name: "m2", NodeName: "n2", ParentCluster: uuids.ClusterID(clusterName)},
 		{Name: "m3", NodeName: "n3", ParentCluster: uuids.ClusterID(secondClusterName)},
-		{Name: "m4", NodeName: "n4", ParentCluster: uuids.ClusterID(secondClusterName), IsCordon: ptr.To(true), IsDraining: ptr.To(false)},
 	}, nil)
 	states.EXPECT().GetNodeStates(gomock.Any(), clusterName).Return(map[string]strategies.WorkloadNodeState{
 		"n1": {IsCordon: ptr.To(true), IsDraining: ptr.To(true)}, "n2": {IsCordon: ptr.To(false), IsDraining: ptr.To(false)},
@@ -147,13 +76,10 @@ func TestNodeEnrichmentGroupsReadsAndPreservesUnknown(t *testing.T) {
 	manager := cluster_manager.NewClusterManager(resources, nil, machines, nil, nil, states)
 	nodes, err := manager.GetAllNodes(t.Context())
 	require.NoError(t, err)
-	require.Equal(t, ptr.To(true), nodes[0].IsCordon, "the workload state wins over the Machine annotation")
 	require.Equal(t, ptr.To(true), nodes[0].IsDraining)
 	require.Equal(t, ptr.To(false), nodes[1].IsCordon)
 	require.Nil(t, nodes[2].IsCordon)
 	require.Nil(t, nodes[2].IsDraining)
-	require.Equal(t, ptr.To(true), nodes[3].IsCordon, "the Machine annotation remains when the workload is unreachable")
-	require.Equal(t, ptr.To(false), nodes[3].IsDraining)
 }
 
 func TestClusterStateAggregation(t *testing.T) {

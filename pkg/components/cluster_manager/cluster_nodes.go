@@ -2,15 +2,12 @@ package cluster_manager
 
 import (
 	"context"
-	"log/slog"
 
 	"github.com/gofrs/uuid"
 	"github.com/samber/lo"
 	lop "github.com/samber/lo/parallel"
 
 	"github.com/vatesfr/vmk-engine/pkg/strategies"
-
-	"k8s.io/utils/ptr"
 )
 
 func (c ClusterManager) resolveNode(ctx context.Context, clusterID, nodeID uuid.UUID) (string, string, error) {
@@ -36,11 +33,7 @@ func (c ClusterManager) SetClusterNodeCordon(ctx context.Context, clusterID, nod
 	if c.workloadResources == nil {
 		return strategies.ErrWorkloadUnavailable
 	}
-	if err := c.workloadResources.SetCordon(ctx, clusterName, nodeName, cordoned); err != nil {
-		return err
-	}
-	c.recordNodeState(ctx, clusterID, nodeID, strategies.WorkloadNodeState{IsCordon: &cordoned, IsDraining: ptr.To(false)})
-	return nil
+	return c.workloadResources.SetCordon(ctx, clusterName, nodeName, cordoned)
 }
 
 func (c ClusterManager) DrainClusterNode(ctx context.Context, clusterID, nodeID uuid.UUID, options strategies.DrainOptions) error {
@@ -54,26 +47,7 @@ func (c ClusterManager) DrainClusterNode(ctx context.Context, clusterID, nodeID 
 	if c.workloadResources == nil {
 		return strategies.ErrWorkloadUnavailable
 	}
-	c.recordNodeState(ctx, clusterID, nodeID, strategies.WorkloadNodeState{IsCordon: ptr.To(true), IsDraining: ptr.To(true)})
-	err = c.workloadResources.Drain(ctx, clusterName, nodeName, options)
-	// The drain cordons first, so a failure can happen before or after the
-	// cordon: read the Node again. An unknown cordon keeps the recorded one.
-	final := strategies.WorkloadNodeState{IsCordon: ptr.To(true), IsDraining: ptr.To(false)}
-	if err != nil {
-		states, _ := c.workloadResources.GetNodeStates(context.WithoutCancel(ctx), clusterName)
-		final.IsCordon = states[nodeName].IsCordon
-	}
-	c.recordNodeState(ctx, clusterID, nodeID, final)
-	return err
-}
-
-// recordNodeState stores the workload Node state on its Machine, so node
-// events report it. The workload operation already happened: a failure here
-// is only logged, and it must survive a client disconnection.
-func (c ClusterManager) recordNodeState(ctx context.Context, clusterID, nodeID uuid.UUID, state strategies.WorkloadNodeState) {
-	if err := c.clusterMachines.SetNodeState(context.WithoutCancel(ctx), clusterID, nodeID, state); err != nil {
-		slog.ErrorContext(ctx, "record node state on Machine", "cluster", clusterID, "node", nodeID, "error", err)
-	}
+	return c.workloadResources.Drain(ctx, clusterName, nodeName, options)
 }
 
 func (c ClusterManager) getNodeStates(ctx context.Context, clusterID uuid.UUID) map[string]strategies.WorkloadNodeState {
@@ -98,14 +72,8 @@ func (c ClusterManager) enrichNodes(ctx context.Context, nodes []strategies.Clus
 		// A partial result can still contain known cordon states after a pod-list failure.
 		states := c.getNodeStates(ctx, nodes[indices[0]].ParentCluster)
 		for _, i := range indices {
-			// The workload state wins; the Machine annotations remain when it is unknown.
 			state := states[nodes[i].NodeName]
-			if state.IsCordon != nil {
-				nodes[i].IsCordon = state.IsCordon
-			}
-			if state.IsDraining != nil {
-				nodes[i].IsDraining = state.IsDraining
-			}
+			nodes[i].IsCordon, nodes[i].IsDraining = state.IsCordon, state.IsDraining
 		}
 	})
 }

@@ -521,7 +521,7 @@ a specific event is emitted for the same update, `*.updated` is not sent.
 | `node.not_ready` | The public node status leaves `Ready`, including for `Unknown`. |
 | `node.deleting` | The Machine acquires a `deletionTimestamp`. |
 | `node.deleted` | The Machine disappears. |
-| `node.updated` | The public `node` snapshot changes (`vm_id`, `ips`, `node_name`, `status`, `version`...) and no more specific node event covers the update. |
+| `node.updated` | The public `node` snapshot changes (`vm_id`, `ips`, `node_name`, `status`, `version`, `is_cordon`, `is_draining`...) and no more specific node event covers the update. |
 
 **Reconciliation pause and resume**
 
@@ -592,8 +592,23 @@ the kubeconfig availability state, without replacing the Cluster record.
 JSON `id` is the resource's API UUID, **not an SSE replay ID**; `uid` is the Kubernetes UID. Node events also
 include `cluster_id` and `cluster_name`. `observed_at` is the server's observation
 time. Removed optional fields, such as a cleared description or the last tag,
-are omitted from the new snapshot. Read REST if workload cordon/drain enrichment
-is needed. Immediate command errors remain in REST responses.
+are omitted from the new snapshot. Immediate command errors remain in REST
+responses.
+
+Node snapshots carry `is_cordon` and `is_draining` from the
+`vmk.vates.tech/cordon` and `vmk.vates.tech/draining` Machine annotations, which
+cordon, uncordon and drain write once the workload Node has changed. Each
+command therefore produces a `node.updated` event. A drain sets both to true
+when it starts, then `is_draining` to false when it ends; after a failed drain,
+`is_cordon` comes from a new read of the Node. The fields are absent for a Node
+never changed through this service, and a change made directly in the workload
+cluster, such as `kubectl cordon`, does not appear in events: REST reads the
+workload cluster and falls back to the annotations only when it is unreachable.
+A drain interrupted by a service restart leaves `vmk.vates.tech/draining` set to
+true until the next cordon, uncordon or drain of that Node; REST reads still
+report the observed state.
+Cluster snapshots do not carry the aggregated `is_cordon`, `is_draining` or
+volumes: read REST for them.
 
 For example, this is an SSE frame with an abbreviated cluster snapshot:
 

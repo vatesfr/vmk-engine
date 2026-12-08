@@ -652,3 +652,35 @@ func TestMachineClientNodeVersion(t *testing.T) {
 func machineMutationCluster(namespace string) *capiv1.Cluster {
 	return &capiv1.Cluster{ObjectMeta: metav1.ObjectMeta{Name: clusterName, Namespace: namespace}}
 }
+
+func TestNodeStateAnnotations(t *testing.T) {
+	machine := machineWithStatus(deleteMachineName, testNamespace, clusterName, false, "")
+	machine.Annotations = map[string]string{nodeDrainingAnnotation: "maybe", "example.com/owner": "kept"}
+	kube := newFakeClient(t, machine)
+	service := NewMachineClient(kube, clientAsCache{kube}, testNamespace)
+	read := func() strategies.ClusterNodeInfo {
+		node, err := service.GetMachineByUUID(t.Context(), deleteMachineUUID)
+		require.NoError(t, err)
+		return node
+	}
+	node := read()
+	require.Nil(t, node.IsCordon, "a Machine never cordoned by the service has no state")
+	require.Nil(t, node.IsDraining, "a malformed annotation is unknown")
+
+	cordoned, draining := true, false
+	require.NoError(t, service.SetNodeState(t.Context(), clusterUUID, deleteMachineUUID, strategies.WorkloadNodeState{IsCordon: &cordoned, IsDraining: &draining}))
+	node = read()
+	require.Equal(t, &cordoned, node.IsCordon)
+	require.Equal(t, &draining, node.IsDraining)
+
+	draining = true
+	require.NoError(t, service.SetNodeState(t.Context(), clusterUUID, deleteMachineUUID, strategies.WorkloadNodeState{IsDraining: &draining}))
+	node = read()
+	require.Equal(t, &cordoned, node.IsCordon, "a nil field keeps its annotation")
+	require.Equal(t, &draining, node.IsDraining)
+	require.NoError(t, kube.Get(t.Context(), client.ObjectKeyFromObject(machine), machine))
+	require.Equal(t, "kept", machine.Annotations["example.com/owner"])
+
+	err := service.SetNodeState(t.Context(), uuids.ClusterID(otherClusterName), deleteMachineUUID, strategies.WorkloadNodeState{IsCordon: &cordoned})
+	require.ErrorIs(t, err, strategies.ErrNodeNotFound, "the Machine must belong to the cluster")
+}

@@ -76,7 +76,7 @@ func TestObserveResourceChangesAndCleanup(t *testing.T) {
 		var changes []strategies.KubernetesResourceChange
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
-		stop, err := NewEventClient(informerCache, testNamespace).ObserveKubernetesResources(ctx, func(change strategies.KubernetesResourceChange) { changes = append(changes, change) })
+		stop, err := NewEventClient(informerCache, testNamespace, nil).ObserveKubernetesResources(ctx, func(change strategies.KubernetesResourceChange) { changes = append(changes, change) })
 		require.NoError(t, err)
 		cluster := &capiv1.Cluster{ObjectMeta: metav1.ObjectMeta{Name: clusterName, Namespace: testNamespace, UID: eventResourceUID}}
 		informerCache.clusters.handler.OnAdd(cluster, true)
@@ -131,7 +131,7 @@ func TestKubeconfigAndClusterArrivalOrder(t *testing.T) {
 			// can overtake queued callbacks and introduce out-of-order snapshots.
 			informerCache.Cache = nil
 			var changes []strategies.KubernetesResourceChange
-			stop, err := NewEventClient(informerCache, testNamespace).ObserveKubernetesResources(context.Background(), func(change strategies.KubernetesResourceChange) {
+			stop, err := NewEventClient(informerCache, testNamespace, nil).ObserveKubernetesResources(context.Background(), func(change strategies.KubernetesResourceChange) {
 				changes = append(changes, change)
 			})
 			require.NoError(t, err)
@@ -185,7 +185,7 @@ func TestKubeconfigAndClusterArrivalOrder(t *testing.T) {
 func TestKubeconfigDeletionAndClusterReplacement(t *testing.T) {
 	informerCache := newEventCache(t)
 	var changes []strategies.KubernetesResourceChange
-	stop, err := NewEventClient(informerCache, testNamespace).ObserveKubernetesResources(context.Background(), func(change strategies.KubernetesResourceChange) {
+	stop, err := NewEventClient(informerCache, testNamespace, nil).ObserveKubernetesResources(context.Background(), func(change strategies.KubernetesResourceChange) {
 		changes = append(changes, change)
 	})
 	require.NoError(t, err)
@@ -234,7 +234,7 @@ func TestObserverSyncTimeoutRollsBackRegistrations(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		informerCache := unsyncedSecretCache{newEventCache(t)}
 		started := time.Now()
-		stop, err := NewEventClient(informerCache, testNamespace).ObserveKubernetesResources(context.Background(), func(strategies.KubernetesResourceChange) {})
+		stop, err := NewEventClient(informerCache, testNamespace, nil).ObserveKubernetesResources(context.Background(), func(strategies.KubernetesResourceChange) {})
 		require.ErrorIs(t, err, context.DeadlineExceeded)
 		assert.Contains(t, err.Error(), "Secret")
 		assert.Equal(t, eventInformerSyncTimeout, time.Since(started))
@@ -247,7 +247,7 @@ func TestObserverSyncTimeoutRollsBackRegistrations(t *testing.T) {
 func TestObserverRegistrationRollsBackOnFailure(t *testing.T) {
 	informerCache := newEventCache(t)
 	informerCache.machines.addError = errors.New("registration rejected")
-	stop, err := NewEventClient(informerCache, testNamespace).ObserveKubernetesResources(context.Background(), func(strategies.KubernetesResourceChange) {})
+	stop, err := NewEventClient(informerCache, testNamespace, nil).ObserveKubernetesResources(context.Background(), func(strategies.KubernetesResourceChange) {})
 	require.Error(t, err)
 	assert.Nil(t, stop)
 	assert.Equal(t, 1, informerCache.clusters.removed)
@@ -256,7 +256,7 @@ func TestObserverRegistrationRollsBackOnFailure(t *testing.T) {
 
 func TestKubeconfigObservationNeverIncludesSecretData(t *testing.T) {
 	cluster := &capiv1.Cluster{ObjectMeta: metav1.ObjectMeta{Name: clusterName, Namespace: testNamespace, UID: eventResourceUID}}
-	source := NewEventClient(newEventCache(t, cluster), testNamespace)
+	source := NewEventClient(newEventCache(t, cluster), testNamespace, nil)
 	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: clusterName + "-kubeconfig", Namespace: testNamespace}, Data: map[string][]byte{kubeconfigKey: []byte(secretExampleValue)}}
 	observation := source.kubeconfigObservation(secret)
 	require.NotNil(t, observation)

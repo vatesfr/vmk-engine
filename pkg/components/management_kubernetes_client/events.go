@@ -26,12 +26,14 @@ const eventInformerSyncTimeout = 30 * time.Second
 type EventClient struct {
 	cache     cache.Cache
 	namespace string
+	// nodes is optional: without it, node events do not report cordon states.
+	nodes strategies.ForWatchingWorkloadNodes
 }
 
 var _ strategies.ForObservingKubernetesResources = EventClient{}
 
-func NewEventClient(informerCache cache.Cache, namespace string) EventClient {
-	return EventClient{cache: informerCache, namespace: namespace}
+func NewEventClient(informerCache cache.Cache, namespace string, nodes strategies.ForWatchingWorkloadNodes) EventClient {
+	return EventClient{cache: informerCache, namespace: namespace, nodes: nodes}
 }
 
 func (c EventClient) ObserveKubernetesResources(ctx context.Context, handle func(strategies.KubernetesResourceChange)) (func(), error) {
@@ -52,6 +54,7 @@ func (c EventClient) ObserveKubernetesResources(ctx context.Context, handle func
 		}
 	}
 	kubeconfigs := kubeconfigEvents{
+		nodes:    c.nodes,
 		clusters: make(map[client.ObjectKey]kubeconfigCluster),
 		secrets:  make(map[client.ObjectKey]kubeconfigState),
 		observed: make(map[client.ObjectKey]*strategies.KubernetesResourceObservation),
@@ -74,11 +77,39 @@ func (c EventClient) ObserveKubernetesResources(ctx context.Context, handle func
 		removers = append(removers, remove)
 	}
 
+	if c.nodes != nil {
+		removers = append(removers, c.nodes.ObserveNodes(ctx, func(change strategies.WorkloadNodeChange) {
+			c.workloadNodeChanged(ctx, change, notify)
+		}))
+	}
+
 	go func() {
 		<-ctx.Done()
 		stop()
 	}()
 	return stop, nil
+}
+
+// workloadNodeChanged reports a cordon change on the Machines that reference
+// the Node. Both snapshots come from the current Machine, so only the cordon
+// state differs.
+func (c EventClient) workloadNodeChanged(ctx context.Context, change strategies.WorkloadNodeChange, notify func(strategies.KubernetesResourceChange)) {
+	machines := &capiv1.MachineList{}
+	if err := c.cache.List(ctx, machines, client.InNamespace(c.namespace),
+		client.MatchingFields{uuids.ClusterUUIDIndexKey: uuids.ClusterID(change.ClusterName).String()},
+	); err != nil {
+		slog.ErrorContext(ctx, "list Machines for a workload Node change", "cluster", change.ClusterName, "node", change.NodeName, "error", err)
+		return
+	}
+	for i := range machines.Items {
+		machine := &machines.Items[i]
+		if machine.Spec.ClusterName != change.ClusterName || machine.Status.NodeRef.Name != change.NodeName {
+			continue
+		}
+		previous, current := c.machineObservation(machine), c.machineObservation(machine)
+		previous.Node.IsCordon, current.Node.IsCordon = change.WasCordon, change.IsCordon
+		notify(strategies.KubernetesResourceChange{Previous: previous, Current: current})
+	}
 }
 
 // observeResource shares only informer registration, namespace filtering,
@@ -157,6 +188,9 @@ func (c EventClient) observeMachines(ctx context.Context, handle func(strategies
 func (c EventClient) machineObservation(machine *capiv1.Machine) *strategies.KubernetesResourceObservation {
 	observation := resourceObservation(machine)
 	info := toClusterNodeInfo(machine)
+	if c.nodes != nil {
+		info.IsCordon = c.nodes.IsCordon(machine.Spec.ClusterName, info.NodeName)
+	}
 	observation.ID = info.ID
 	observation.Kind, observation.Node = strategies.ObservedNode, &info
 	observation.ClusterName = machine.Spec.ClusterName
@@ -200,6 +234,8 @@ type kubeconfigCluster struct {
 // kubeconfigEvents joins independently ordered informer callbacks. It retains
 // only identity and availability, never Secret contents or Cluster snapshots.
 type kubeconfigEvents struct {
+	// nodes follows kubeconfig availability: a Node watch runs while it lasts.
+	nodes    strategies.ForWatchingWorkloadNodes
 	mu       sync.Mutex
 	clusters map[client.ObjectKey]kubeconfigCluster
 	secrets  map[client.ObjectKey]kubeconfigState
@@ -215,6 +251,9 @@ func (k *kubeconfigEvents) clusterChanged(change strategies.KubernetesResourceCh
 		key := observationKey(change.Previous)
 		delete(k.clusters, key)
 		delete(k.observed, key)
+		if k.nodes != nil {
+			k.nodes.ForgetCluster(key.Name)
+		}
 		return
 	}
 	key := observationKey(resource)
@@ -256,6 +295,14 @@ func (k *kubeconfigEvents) reconcile(key client.ObjectKey, initial bool, notify 
 	current.KubeconfigAvailable = secret.available && (secret.ownerUID == "" || secret.ownerUID == cluster.identity.UID)
 	previous := k.observed[key]
 	k.observed[key] = &current
+	// Called on every Secret change too, so a rotated kubeconfig restarts the watch.
+	if k.nodes != nil {
+		if current.KubeconfigAvailable {
+			k.nodes.WatchCluster(key.Name)
+		} else {
+			k.nodes.ForgetCluster(key.Name)
+		}
+	}
 	if !initial && ((previous == nil && current.KubeconfigAvailable) ||
 		(previous != nil && previous.KubeconfigAvailable != current.KubeconfigAvailable)) {
 		notify(strategies.KubernetesResourceChange{Previous: previous, Current: &current})

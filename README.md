@@ -334,7 +334,7 @@ For each operation the service reads `<cluster>-kubeconfig`, key `value`, from
 the management namespace and creates a separate workload connection in memory.
 Kubeconfig rotation takes effect on the next operation; no kubeconfig file is
 written. The API endpoint must be reachable from the service. The kubeconfig's
-identity needs `get`, `list`, `patch` on Nodes, `list` on Pods across namespaces,
+identity needs `get`, `list`, `watch`, `patch` on Nodes, `list` on Pods across namespaces,
 and `create` on `pods/eviction`. These permissions belong to the workload cluster;
 the management ServiceAccount retains its existing namespace-scoped permissions.
 
@@ -540,7 +540,7 @@ a specific event is emitted for the same update, `*.updated` is not sent.
 | `node.not_ready` | The public node status leaves `Ready`, including for `Unknown`. |
 | `node.deleting` | The Machine acquires a `deletionTimestamp`. |
 | `node.deleted` | The Machine disappears. |
-| `node.updated` | The public `node` snapshot changes (`vm_id`, `ips`, `node_name`, `status`, `version`...) and no more specific node event covers the update. |
+| `node.updated` | The public `node` snapshot changes (`vm_id`, `ips`, `node_name`, `status`, `version`, `is_cordon`...) and no more specific node event covers the update. |
 
 **Reconciliation pause and resume**
 
@@ -611,8 +611,17 @@ the kubeconfig availability state, without replacing the Cluster record.
 JSON `id` is the resource's API UUID, **not an SSE replay ID**; `uid` is the Kubernetes UID. Node events also
 include `cluster_id` and `cluster_name`. `observed_at` is the server's observation
 time. Removed optional fields, such as a cleared description or the last tag,
-are omitted from the new snapshot. Read REST if workload cordon/drain enrichment
-is needed. Immediate command errors remain in REST responses.
+are omitted from the new snapshot. Immediate command errors remain in REST
+responses.
+
+Node snapshots carry `is_cordon` from a watch on the Nodes of each workload
+cluster, which runs while the cluster's kubeconfig is available and restarts
+when it rotates. A cordon or uncordon, through this service or `kubectl`,
+therefore produces `node.updated`, and so does the cordon at the start of a
+drain. `is_cordon` is absent until the workload Nodes are listed, or when the
+Node is unknown. Node snapshots do not carry `is_draining`, and cluster
+snapshots do not carry the aggregated `is_cordon`, `is_draining` or volumes:
+read REST for them.
 
 For example, this is an SSE frame with an abbreviated cluster snapshot:
 

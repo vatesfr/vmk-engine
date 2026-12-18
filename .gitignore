@@ -8,5 +8,6 @@
 # Build and test outputs
 /bin/
 /http-server
+/dist/
 coverage*
 *.log

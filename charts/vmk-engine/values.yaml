@@ -1,7 +1,7 @@
 replicaCount: 1
 
 image:
-  repository: vmk-engine
+  repository: ghcr.io/vatesfr/vmk-engine
   pullPolicy: IfNotPresent
   tag: ""
 

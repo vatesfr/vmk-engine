@@ -1260,13 +1260,16 @@ kubectl create namespace vmk-system
 kubectl --namespace vmk-system create secret generic vmk-engine-api-key \
   --from-literal=api-key="$(openssl rand -hex 32)"
 
-helm upgrade --install vmk-engine ./charts/vmk-engine \
+helm upgrade --install vmk-engine oci://ghcr.io/vatesfr/charts/vmk-engine \
+  --version 0.1.0 \
   --namespace vmk-system \
   --set config.namespace=capi-system \
-  --set apiKey.existingSecret=vmk-engine-api-key \
-  --set image.repository=registry.example.com/vmk-engine \
-  --set image.tag=0.1.0
+  --set apiKey.existingSecret=vmk-engine-api-key
 ```
+
+The chart pulls `ghcr.io/vatesfr/vmk-engine` at the chart's `appVersion`. To
+install from a checkout, replace the OCI reference with `./charts/vmk-engine`
+and drop `--version`.
 
 vmk-engine needs to read every Secret of `config.namespace`, where Cluster API
 stores the workload kubeconfigs. With two namespaces it keeps that access, while
@@ -1288,7 +1291,7 @@ By default, the chart creates a `Role` in the target namespace and a
 | Value | Default | Description |
 | --- | --- | --- |
 | `replicaCount` | `1` | Replica count when autoscaling is disabled |
-| `image.repository` | `vmk-engine` | Image repository |
+| `image.repository` | `ghcr.io/vatesfr/vmk-engine` | Image repository |
 | `image.tag` | chart `appVersion` | Image tag |
 | `image.pullPolicy` | `IfNotPresent` | Image pull policy |
 | `config.namespace` | release namespace | Target CAPI namespace |
@@ -1574,6 +1577,23 @@ k8s/deployment.yaml              basic Kubernetes manifest for local use
 Dockerfile                       multi-stage image build
 ```
 
+## Releasing
+
+Pushing a `v*` tag runs [the release workflow](.github/workflows/release.yaml),
+which publishes the image `ghcr.io/vatesfr/vmk-engine:<tag>` and the chart
+`oci://ghcr.io/vatesfr/charts/vmk-engine`, both signed with Cosign. The tagged
+commit must be on `main`.
+
+- **Application release** (`v0.2.0`, `v0.2.0-rc.1`): set `appVersion` in
+  [Chart.yaml](charts/vmk-engine/Chart.yaml) to the tag and bump the chart
+  `version`, then tag. The workflow fails if `appVersion` differs from the tag.
+- **Chart-only release** (`v0.2.0-1`, `v0.2.0-2`…): bump only the chart
+  `version`; the tag is the current `appVersion` followed by `-N`. The image is
+  not rebuilt.
+
+Helm overwrites a chart version that already exists in the registry: bump the
+chart `version` for every release.
+
 ## Known limitations and roadmap
 
 - replace the shared API key with mutual TLS (client certificates), which also
@@ -1582,8 +1602,7 @@ Dockerfile                       multi-stage image build
 - add server-side defaults and policy for cluster creation;
 - extend the existing HTTP error mapping for additional Kubernetes failure cases;
 - extend unit coverage and add integration and end-to-end tests;
-- add observability, structured logging, and graceful shutdown;
-- define an image versioning and publishing strategy.
+- add observability, structured logging, and graceful shutdown.
 
 ## License
 
